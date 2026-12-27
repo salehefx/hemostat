@@ -1,0 +1,70 @@
+ffmpeg-minimal-builds ffmpeg-n9.1 (win-x86_64)
+Built by: https://github.com/SimpNick6703/ffmpeg-minimal-builds/actions/runs/44947505593
+Build recipe: https://github.com/SimpNick6703/ffmpeg-minimal-builds/commit/6f92bdf29314bd944ce73d02e64165bfb2064eb8
+License: GPL-3.0-or-later (--enable-gpl --enable-version3); license texts in licenses/
+
+Sources:
+  FFmpeg n9.1: https://github.com/FFmpeg/FFmpeg/commit/74e4393595cf2b5857f0da925c4e0dd74ea306e5
+  nv-codec-headers: https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git;a=commit;h=f2053071ea93137255b6dcf42e9b4c9e0965a44e
+  AMF headers: https://github.com/GPUOpen-LibrariesAndSDKs/AMF/commit/57ee0cfb0e1a08d9041f77435653794c1b012be0
+  MSYS2 UCRT64 packages (sources: https://github.com/msys2/MINGW-packages, https://repo.msys2.org/mingw/sources/):
+    mingw-w64-ucrt-x86_64-x264 0.165.r3222.b35605a-3
+    mingw-w64-ucrt-x86_64-x265 4.3-1
+    mingw-w64-ucrt-x86_64-libvpl 2.17.0-1
+    mingw-w64-ucrt-x86_64-zlib 1.4-2
+    mingw-w64-ucrt-x86_64-zimg 3.0.6-3
+    mingw-w64-ucrt-x86_64-dav1d 1.5.5-1
+
+
+  configuration:
+    --target-os=mingw64
+    --arch=x86_64
+    --pkg-config-flags=--static
+    --extra-cflags=-O3
+    --extra-ldflags='-static -static-libgcc -static-libstdc++'
+    --extra-libs='-lstdc++ -lm -lpthread'
+    --disable-shared
+    --enable-static
+    --disable-everything
+    --disable-doc
+    --disable-debug
+    --disable-network
+    --disable-autodetect
+    --enable-small
+    --enable-w32threads
+    --enable-gpl
+    --enable-version3
+    --enable-zlib
+    --enable-ffmpeg
+    --enable-ffprobe
+    --enable-avcodec
+    --enable-avformat
+    --enable-avfilter
+    --enable-avdevice
+    --enable-swscale
+    --enable-swresample
+    --enable-libx264
+    --enable-libx265
+    --enable-cuda
+    --enable-nvenc
+    --enable-nvdec
+    --enable-ffnvcodec
+    --enable-cuda-llvm
+    --enable-amf
+    --enable-libvpl
+    --enable-libzimg
+    --enable-libdav1d
+    --enable-d3d11va
+    --enable-dxva2
+    --enable-hwaccel='h264_nvdec,hevc_nvdec,av1_nvdec,h264_d3d11va,hevc_d3d11va,av1_d3d11va,h264_dxva2,hevc_dxva2,av1_dxva2'
+    --enable-filter='fps,scale,format,hwupload,hwupload_cuda,hwdownload,hwmap,null,color,scale_cuda,scale_qsv,vpp_qsv,vpp_amf,zscale,tonemap,aresample,aformat,anull'
+    --enable-indev=lavfi
+    --enable-demuxer='mov,matroska,avi,flv,concat,rawvideo'
+    --enable-muxer='mp4,matroska,null,rawvideo'
+    --enable-parser='h264,hevc,av1,aac,opus,ac3'
+    --enable-decoder='h264,hevc,av1,libdav1d,vp9,mjpeg,mpeg4,aac,mp3,opus,flac,vorbis,ac3,eac3,pcm_s16le,pcm_s24le,pcm_f32le,rawvideo,wrapped_avframe'
+    --enable-encoder='libx264,libx265,h264_nvenc,hevc_nvenc,h264_amf,hevc_amf,h264_qsv,hevc_qsv,rawvideo,wrapped_avframe,aac'
+    --enable-bsf='aac_adtstoasc,extract_extradata,h264_mp4toannexb,null'
+    --enable-protocol='file,pipe'
+
+Exiting with exit code 0

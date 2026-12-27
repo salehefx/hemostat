@@ -1,0 +1,836 @@
+/// Hemostat background worker: runs one queued batch from a job file, writes a status file,
+/// and stops when a cancel flag file appears. Runs as `hemsostat_worker.exe`.
+namespace hemostat.worker
+
+struct WItem {
+    pub id: u64 = 0
+    pub kind: u8 = 0
+    pub source: str = ""
+    pub target: u64 = 0
+    pub out_dir: str = ""
+    // 0 queued, 1 running, 2 done, 3 skipped, 4 failed, 5 cancelled
+    pub state: u8 = 0
+    pub progress: u32 = 0
+    pub stage: str = ""
+    pub error: str = ""
+    pub note: str = ""
+    pub out_path: str = ""
+    pub out_bytes: u64 = 0
+    pub out_w: u64 = 0
+    pub out_h: u64 = 0
+    pub plan_kbps: u64 = 0
+    // video
+    pub codec_ix: u64 = 0
+    pub res_ix: u64 = 0
+    pub enc_ix: u64 = 0
+    pub keep_audio: bool = true
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub duration_ms: u64 = 0
+    pub fps_milli: u64 = 0
+    pub audio_channels: u64 = 0
+    pub has_audio: bool = false
+    pub hdr: bool = false
+    // image
+    pub max_edge: u64 = 0
+    pub format_ix: u64 = 0
+}
+
+struct PassResult {
+    pub ok: bool = false
+    pub cancelled: bool = false
+    pub log: str = ""
+}
+
+fn pu64(text: str) -> u64 {
+    std.num.parse_u64(text.trim()) ?? 0u64
+}
+
+fn pbool(text: str) -> bool {
+    (std.num.parse_u64(text.trim()) ?? 0u64) != 0u64
+}
+
+fn clean(text: str) -> str {
+    let t = std.text.join(text.split("|"), "/")
+    let t2 = std.text.join(t.split("\n"), " ")
+    std.text.join(t2.split("\r"), " ")
+}
+
+fn parse_job(text: str) -> Vec<WItem> {
+    let items = Vec.new<WItem>()
+    let i: u64 = 0
+    let lines = text.split("\n")
+    while i < lines.len() {
+        let l = lines[i].trim()
+        if l.len() > 0u64 && !l.starts_with("HEMOSTAT") {
+            let p = l.split("|")
+            if p.len() >= 15u64 && p[0] == "V" {
+                let it = WItem {
+                    id: pu64(p[1])
+                    kind: 1u8
+                    target: pu64(p[2])
+                    source: p[3].clone()
+                    codec_ix: pu64(p[4])
+                    res_ix: pu64(p[5])
+                    enc_ix: pu64(p[6])
+                    keep_audio: pbool(p[7])
+                    width: pu64(p[8])
+                    height: pu64(p[9])
+                    duration_ms: pu64(p[10])
+                    fps_milli: pu64(p[11])
+                    audio_channels: pu64(p[12])
+                    has_audio: pbool(p[13])
+                    hdr: pbool(p[14])
+                    out_dir: if p.len() >= 16u64 && p[15] != "-" { p[15].clone() } else { "".clone() }
+                }
+                items.push(it)
+            } else if p.len() >= 6u64 && p[0] == "I" {
+                let it = WItem {
+                    id: pu64(p[1])
+                    kind: 2u8
+                    target: pu64(p[2])
+                    source: p[3].clone()
+                    max_edge: pu64(p[4])
+                    format_ix: pu64(p[5])
+                    out_dir: if p.len() >= 7u64 && p[6] != "-" { p[6].clone() } else { "".clone() }
+                }
+                items.push(it)
+            }
+        }
+        i += 1u64
+    }
+    items
+}
+
+fn status_text(items: Vec<WItem>, ended: bool) -> str {
+    let out = "HEMOSTAT-STATUS-1\n"
+    let i: u64 = 0
+    while i < items.len() {
+        let it = items[i]
+        if it.state == 1u8 {
+            out.push("P|${it.id}|${it.progress}|${clean(it.stage)}\n")
+        } else if it.state == 2u8 {
+            out.push("D|${it.id}|${it.out_bytes}|${it.out_w}|${it.out_h}|${clean(it.note)}|${clean(it.out_path)}\n")
+        } else if it.state == 3u8 {
+            out.push("S|${it.id}|${it.out_bytes}|${clean(it.note)}\n")
+        } else if it.state == 4u8 {
+            out.push("F|${it.id}|${clean(it.error)}\n")
+        } else if it.state == 5u8 {
+            out.push("C|${it.id}\n")
+        }
+        i += 1u64
+    }
+    if ended { out.push("R|1\n") } else { out.push("R|0\n") }
+    // Heartbeat: the UI treats a missing worker heartbeat as a dead worker.
+    out.push("B|${std.perf.now_ns()}\n")
+    out
+}
+
+fn write_status(status_file: str, items: Vec<WItem>, ended: bool) needs { std.sys.Fs } {
+    let b = std.bytes.of_str(status_text(items, ended))
+    let _ = hemostat.store.write_bytes(status_file.clone(), b)
+}
+
+// ---------------------------------------------------------------------------
+// Image job
+// ---------------------------------------------------------------------------
+
+fn image_format_of(ix: u64) -> hemostat.core.ImageFormat {
+    if ix == 1u64 { .Jpeg } else if ix == 2u64 { .Png } else if ix == 3u64 { .Webp } else { .Auto }
+}
+
+fn process_image(mut items: Vec<WItem>, idx: u64, status_file: str, cancel_file: str) needs { std.sys.Fs, std.sys.Env } {
+    let source = items[idx].source.clone()
+    let target = items[idx].target
+    let size = hemostat.store.file_size(source)
+    if size == 0u64 {
+        items[idx].state = 4u8
+        items[idx].error = "Could not read the image file."
+        return
+    }
+    if size <= target {
+        items[idx].state = 3u8
+        items[idx].progress = 1000u32
+        items[idx].out_bytes = size
+        items[idx].note = "Already fits — original kept"
+        return
+    }
+    let out_dir = items[idx].out_dir.clone()
+    if out_dir.len() > 0u64 && !hemostat.store.dir_exists(out_dir.clone()) {
+        items[idx].state = 4u8
+        items[idx].stage = ""
+        items[idx].error = "The chosen output folder no longer exists."
+        return
+    }
+    if hemostat.store.file_exists(cancel_file.clone()) {
+        items[idx].state = 5u8
+        items[idx].stage = ""
+        items[idx].progress = 0u32
+        return
+    }
+    items[idx].state = 1u8
+    items[idx].progress = 100u32
+    items[idx].stage = "Compressing image"
+    write_status(status_file, items, false)
+
+    let bytes = match (try hemostat.store.read_bytes(source.clone())) {
+        .Ok(b) => b,
+        .Err(_) => {
+            items[idx].state = 4u8
+            items[idx].stage = ""
+            items[idx].error = "Could not read the image file."
+            return
+        }
+    }
+    let animated = hemostat.images.source_may_be_animated(bytes, source.clone())
+    let settings = hemostat.core.ImageSettings {
+        target_bytes: target
+        max_edge: hemostat.model.image_max_edge_of(items[idx].max_edge)
+        format: image_format_of(items[idx].format_ix)
+    }
+    let outcome = match (try hemostat.images.compress_image_tick(bytes, size, settings, |step: u32| -> bool {
+        if step == 2u32 { items[idx].progress = 300u32 }
+        if step == 10u32 || step == 11u32 || step == 12u32 { items[idx].progress = 600u32 }
+        write_status(status_file.clone(), items, false)
+        !hemostat.store.file_exists(cancel_file.clone())
+    })) {
+        .Ok(o) => o,
+        .Err(err) => {
+            if err is .Cancelled {
+                items[idx].state = 5u8
+                items[idx].stage = ""
+                items[idx].progress = 0u32
+                return
+            }
+            items[idx].state = 4u8
+            items[idx].stage = ""
+            items[idx].error = hemostat.images.describe_failure(err)
+            return
+        }
+    }
+    if hemostat.store.file_exists(cancel_file.clone()) {
+        items[idx].state = 5u8
+        items[idx].stage = ""
+        items[idx].progress = 0u32
+        return
+    }
+    let fmt = outcome.format
+    let ow = outcome.out_w
+    let oh = outcome.out_h
+    let oq = outcome.quality
+    let nbytes = outcome.bytes
+    let data = outcome.data
+    let ext = hemostat.images.format_ext(fmt)
+    let dest_base = if out_dir.len() > 0u64 {
+        "${out_dir}\\${hemostat.core.file_name(source.clone())}"
+    } else {
+        source.clone()
+    }
+    // Write to a partial file beside the destination, then rename so a crash or kill can
+    // never leave a truncated file under the final name.
+    let final_path = hemostat.store.unique_output(dest_base.clone(), "_shrunk", ext)
+    let dest_dir = hemostat.core.dir_of(final_path.clone())
+    let nonce = std.perf.now_ns()
+    let tmp_path = if dest_dir.len() > 0u64 {
+        "$dest_dir\\.hemostat-img-${items[idx].id}-${nonce}.part"
+    } else {
+        ".hemostat-img-${items[idx].id}-${nonce}.part"
+    }
+    if !hemostat.store.write_bytes(tmp_path.clone(), data) {
+        hemostat.store.remove_file_soft(tmp_path.clone())
+        items[idx].state = 4u8
+        items[idx].stage = ""
+        items[idx].error = "Could not write the compressed image to this folder."
+        return
+    }
+    let saved = false
+    let tries: u32 = 0u32
+    while tries < 6u32 && !saved {
+        tries += 1u32
+        if hemostat.store.file_exists(final_path.clone()) {
+            final_path = hemostat.store.unique_output(dest_base.clone(), "_shrunk", ext)
+        }
+        if hemostat.store.rename_file(tmp_path.clone(), final_path.clone()) {
+            saved = true
+        } else if !hemostat.store.file_exists(final_path.clone()) {
+            tries = 6u32
+        }
+    }
+    if !saved {
+        hemostat.store.remove_file_soft(tmp_path)
+        items[idx].state = 4u8
+        items[idx].stage = ""
+        items[idx].error = "Could not write the compressed image to this folder."
+        return
+    }
+    let note = if fmt == hemostat.images.FORMAT_JPEG {
+        "JPEG · ${ow}×${oh} · q${oq}"
+    } else {
+        "${hemostat.images.format_label(fmt)} · ${ow}×${oh}"
+    }
+    if animated { note.push(" · first frame") }
+    items[idx].state = 2u8
+    items[idx].progress = 1000u32
+    items[idx].stage = ""
+    items[idx].error = ""
+    items[idx].out_path = final_path
+    items[idx].out_bytes = nbytes
+    items[idx].out_w = ow
+    items[idx].out_h = oh
+    items[idx].note = note
+}
+
+// ---------------------------------------------------------------------------
+// Video job
+// ---------------------------------------------------------------------------
+
+fn spawn_ffmpeg(ffmpeg: str, args: Vec<str>, log_path: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let cmd = std.sys.command(ffmpeg)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1u64
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .File { path: log_path.clone(), append: false }
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    }
+    match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+}
+
+fn stage_words(cpu: bool, pass: u8, hw: hemostat.video.HwVendor, speed: str, retry: bool) -> str {
+    let tail = if speed.len() > 0u64 { " · $speed" } else { "" }
+    if retry {
+        if cpu {
+            if pass == 1u8 { "Re-clamping · pass 1/2$tail" } else { "Re-clamping · pass 2/2$tail" }
+        } else {
+            "Re-clamping on ${hemostat.video.vendor_label(hw)}$tail"
+        }
+    } else if cpu {
+        if pass == 1u8 { "Analysing video$tail" } else { "Encoding · pass 2/2$tail" }
+    } else {
+        "Encoding on ${hemostat.video.vendor_label(hw)}$tail"
+    }
+}
+
+fn run_pass(
+    ffmpeg: str,
+    source: str,
+    plan: hemostat.core.VideoPlan,
+    kbps: u64,
+    is_hevc: bool,
+    cpu: bool,
+    hw: hemostat.video.HwVendor,
+    pass: u8,
+    passlog: str,
+    out_tmp: str,
+    attempt: u32,
+    temp_dir: str,
+    retry_mode: bool,
+    cancel_file: str,
+    status_file: str,
+    mut items: Vec<WItem>,
+    idx: u64,
+) -> PassResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let tag = if cpu { if pass == 1u8 { "p1" } else { "p2" } } else { "gpu" }
+    let progress_path = "${temp_dir}\\prog-${attempt}-${tag}.txt"
+    let log_path = "${temp_dir}\\log-${attempt}-${tag}.txt"
+    let args = hemostat.video.encode_args(source, plan, kbps, is_hevc, cpu, hw, pass, passlog, out_tmp)
+    // Point FFmpeg's own -progress file at our progress path so every update is flushed to disk.
+    let ai: u64 = 0
+    while ai < args.len() {
+        if args[ai] == "pipe:1" { args[ai] = progress_path.clone() }
+        ai += 1u64
+    }
+    let copt = spawn_ffmpeg(ffmpeg, args, log_path.clone())
+    let .Some(child) = copt else {
+        return PassResult { ok: false, cancelled: false, log: "Could not start the encoder.".clone() }
+    }
+    items[idx].state = 1u8
+    items[idx].stage = stage_words(cpu, pass, hw, "", retry_mode)
+    write_status(status_file, items, false)
+    let c = child
+    // Absolute cap ~5.8 h; a pass that makes no progress for ~2 min is treated as hung.
+    let loops: u32 = 0u32
+    let idle: u32 = 0u32
+    let last_raw: u64 = 0u64
+    let last_read: u32 = 0u32
+    let last_write: u32 = 0u32
+    let frac: u32 = 0u32
+    let speed: str = ""
+    while loops < 300000u32 && idle < 1800u32 {
+        loops += 1u32
+        if hemostat.store.file_exists(cancel_file.clone()) {
+            std.sys.IoChild.abort(move c)
+            return PassResult { ok: false, cancelled: true, log: "".clone() }
+        }
+        if loops - last_read >= 3u32 {
+            last_read = loops
+            let ptext = hemostat.store.read_text_soft(progress_path.clone())
+            let (nt, nf, ns) = hemostat.video.parse_progress_raw(ptext, plan.duration_ms)
+            frac = nf
+            if ns.len() > 0u64 { speed = ns }
+            // Stall detection uses raw output time (microseconds), not permille, so slow
+            // encodes whose permille value stays unchanged are not treated as hung.
+            if nt != last_raw {
+                idle = 0u32
+                last_raw = nt
+            } else {
+                idle += 3u32
+            }
+        }
+        items[idx].progress = hemostat.video.overall_progress(frac, pass, cpu)
+        items[idx].stage = stage_words(cpu, pass, hw, speed.clone(), retry_mode)
+        if loops - last_write >= 3u32 {
+            last_write = loops
+            write_status(status_file.clone(), items, false)
+        }
+        let wait_res = try std.sys.IoChild.try_wait(mut c)
+        match wait_res {
+            .Ok(wait) => match wait {
+                .None => (),
+                .Some(exit) => {
+                    let ok = match exit {
+                        .Code { code } => code == 0u8,
+                        _ => false,
+                    }
+                    match (try std.sys.IoChild.close(move c)) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                    let log = hemostat.store.read_text_soft(log_path.clone())
+                    return PassResult { ok, cancelled: false, log }
+                }
+            },
+            .Err(_) => {
+                std.sys.IoChild.abort(move c)
+                return PassResult { ok: false, cancelled: false, log: "Lost track of the encoder process.".clone() }
+            }
+        }
+        std.time.sleep(std.time.millis(70))
+    }
+    std.sys.IoChild.abort(move c)
+    PassResult { ok: false, cancelled: false, log: "The encoder timed out.".clone() }
+}
+
+fn pick_audio_label(plan: hemostat.core.VideoPlan) -> str {
+    if plan.audio_kbps == 0u64 { "".clone() } else { " + AAC".clone() }
+}
+
+fn fail_item(mut items: Vec<WItem>, idx: u64, message: str) {
+    items[idx].state = 4u8
+    items[idx].stage = ""
+    items[idx].progress = 0u32
+    items[idx].error = message.clone()
+}
+
+fn detail_from_log(log_text: str, fallback: str) -> str {
+    let tail = hemostat.video.log_tail(log_text)
+    if tail.len() > 0u64 { tail } else { fallback.clone() }
+}
+
+fn plan_message(why: hemostat.core.PlanError) -> str {
+    match why {
+        .BadDuration => "This video has no readable duration.".clone()
+        .BadDimensions => "This video has an unsupported frame size.".clone()
+        .TargetTooSmall => "Target too small for this video. Pick a larger size, or lower the resolution / remove audio.".clone()
+    }
+}
+
+fn next_res_cap(cur_long: u64) -> u64 {
+    let caps: [u64; 8] = [2160u64, 1920u64, 1600u64, 1280u64, 1024u64, 854u64, 640u64, 480u64]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if caps[i] < cur_long { return caps[i] }
+        i += 1u64
+    }
+    0u64
+}
+
+fn process_video(
+    mut items: Vec<WItem>,
+    idx: u64,
+    ffmpeg: str,
+    status_file: str,
+    cancel_file: str,
+    hw: hemostat.video.HwCaps,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let source = items[idx].source.clone()
+    // Re-probe at execution time so a file replaced since it was added cannot use stale metadata.
+    let probed = match (try hemostat.probe.probe_video(source.clone())) {
+        .Ok(p) => p,
+        .Err(e) => {
+            fail_item(mut items, idx, hemostat.probe.describe_probe_error(e).clone())
+            return
+        }
+    }
+    if probed.size_bytes == 0u64 {
+        fail_item(mut items, idx, "Could not read the video file.".clone())
+        return
+    }
+    items[idx].width = probed.width
+    items[idx].height = probed.height
+    items[idx].duration_ms = probed.duration_ms
+    items[idx].fps_milli = probed.fps_milli
+    items[idx].audio_channels = probed.audio_channels
+    items[idx].has_audio = probed.has_audio
+    items[idx].hdr = probed.hdr
+    let vs = hemostat.core.VideoSettings {
+        target_bytes: items[idx].target
+        codec: hemostat.model.codec_of(items[idx].codec_ix)
+        resolution: hemostat.model.resolution_of(items[idx].res_ix)
+        encoder: hemostat.model.encoder_of(items[idx].enc_ix)
+        keep_audio: items[idx].keep_audio
+    }
+    let res_cap: u64 = 0u64
+    let plan_res = try hemostat.core.plan_video_with_cap(probed.duration_ms, probed.width, probed.height, probed.fps_milli, probed.audio_channels, probed.has_audio, probed.hdr, res_cap, vs)
+    let .Ok(plan) = plan_res else {
+        let why = match plan_res { .Err(e) => e, .Ok(_) => hemostat.core.PlanError.TargetTooSmall }
+        fail_item(mut items, idx, plan_message(why))
+        return
+    }
+    let target = plan.target_bytes
+    if probed.size_bytes <= target {
+        items[idx].state = 3u8
+        items[idx].progress = 1000u32
+        items[idx].out_bytes = probed.size_bytes
+        items[idx].out_w = plan.out_w
+        items[idx].out_h = plan.out_h
+        items[idx].note = "Already fits — original kept"
+        return
+    }
+    let is_hevc = items[idx].codec_ix == 2u64
+    let use_hw = items[idx].enc_ix != 1u64
+    let hw_use = hemostat.video.HwVendor.Cpu
+    if use_hw { hw_use = hemostat.video.choose_vendor(hw, is_hevc) }
+    let cpu = hw_use is .Cpu
+    if cpu { hw_use = .Cpu }
+    let out_dir = items[idx].out_dir.clone()
+    if out_dir.len() > 0u64 && !hemostat.store.dir_exists(out_dir.clone()) {
+        fail_item(mut items, idx, "The chosen output folder no longer exists.".clone())
+        return
+    }
+    let dest_base = if out_dir.len() > 0u64 {
+        "${out_dir}\\${hemostat.core.file_name(source.clone())}"
+    } else {
+        source.clone()
+    }
+    let final_path = hemostat.store.unique_output(dest_base.clone(), "_shrunk", "mp4")
+    let nonce = std.perf.now_ns()
+    let temp_dir = "${hemostat.store.temp_root()}\\hemostat\\enc-${items[idx].id}-${nonce}"
+    if !hemostat.store.ensure_dir(temp_dir.clone()) {
+        fail_item(mut items, idx, "Could not create a temporary work folder.".clone())
+        return
+    }
+    // Keep the partial output beside the destination so the final rename stays on one volume.
+    let part_dir = hemostat.core.dir_of(final_path.clone())
+    let out_tmp = if part_dir.len() > 0u64 {
+        "$part_dir\\.hemostat-${items[idx].id}-${nonce}.part.mp4"
+    } else {
+        ".hemostat-${items[idx].id}-${nonce}.part.mp4"
+    }
+    let passlog = "${temp_dir}\\pass"
+    let kbps = plan.video_kbps
+    let attempt: u32 = 1u32
+    let pass: u8 = if cpu { 1u8 } else { 0u8 }
+    let active = true
+    let guard: u32 = 0u32
+    let retry_mode = false
+    let audio_dropped = false
+    items[idx].state = 1u8
+    items[idx].progress = 0u32
+    write_status(status_file.clone(), items, false)
+    while active && guard < 80u32 {
+        guard += 1u32
+        if hemostat.store.file_exists(cancel_file.clone()) {
+            items[idx].state = 5u8
+            items[idx].stage = ""
+            items[idx].progress = 0u32
+            active = false
+            continue
+        }
+        let pr = run_pass(ffmpeg, source.clone(), plan, kbps, is_hevc, cpu, hw_use, pass, passlog.clone(), out_tmp.clone(), attempt, temp_dir.clone(), retry_mode, cancel_file.clone(), status_file.clone(), mut items, idx)
+        if pr.cancelled {
+            items[idx].state = 5u8
+            items[idx].stage = ""
+            items[idx].progress = 0u32
+            active = false
+            continue
+        }
+        if cpu && pass == 1u8 {
+            if !pr.ok {
+                fail_item(mut items, idx, detail_from_log(pr.log, "The CPU analysis pass failed."))
+                active = false
+            } else {
+                pass = 2u8
+                if retry_mode {
+                    items[idx].stage = "Re-clamping · pass 2/2"
+                } else {
+                    items[idx].stage = "Encoding · pass 2/2"
+                }
+                items[idx].progress = 450u32
+                write_status(status_file.clone(), items, false)
+            }
+        } else {
+            let failed_pass = !pr.ok
+            let actual = 0u64
+            if !failed_pass {
+                actual = hemostat.store.file_size(out_tmp.clone())
+                if actual == 0u64 { failed_pass = true }
+            }
+            if failed_pass {
+                let dropped = false
+                if plan.audio_kbps > 0u64 && !audio_dropped {
+                    // The audio track may be unsupported: retry once with audio removed.
+                    vs.keep_audio = false
+                    let r2 = try hemostat.core.plan_video_with_cap(probed.duration_ms, probed.width, probed.height, probed.fps_milli, probed.audio_channels, probed.has_audio, probed.hdr, res_cap, vs)
+                    match r2 {
+                        .Ok(p2) => {
+                            plan = p2
+                            kbps = plan.video_kbps
+                            audio_dropped = true
+                            dropped = true
+                            attempt = 1u32
+                            pass = if cpu { 1u8 } else { 0u8 }
+                            retry_mode = true
+                            hemostat.store.remove_file_soft(out_tmp.clone())
+                            write_status(status_file.clone(), items, false)
+                        }
+                        .Err(_) => (),
+                    }
+                }
+                if !dropped {
+                    if !cpu {
+                        // Hardware encoders can fail on this machine or format: switch to CPU two-pass.
+                        cpu = true
+                        hw_use = .Cpu
+                        attempt = 1u32
+                        pass = 1u8
+                        kbps = plan.video_kbps
+                        retry_mode = true
+                        hemostat.store.remove_file_soft(out_tmp.clone())
+                        write_status(status_file.clone(), items, false)
+                    } else {
+                        fail_item(mut items, idx, detail_from_log(pr.log, "The encoder produced no usable output."))
+                        active = false
+                    }
+                }
+            } else if actual <= target {
+                let saved = false
+                let stries: u32 = 0u32
+                while stries < 6u32 && !saved {
+                    stries += 1u32
+                    if hemostat.store.file_exists(final_path.clone()) {
+                        final_path = hemostat.store.unique_output(dest_base.clone(), "_shrunk", "mp4")
+                    }
+                    if hemostat.store.rename_file(out_tmp.clone(), final_path.clone()) {
+                        saved = true
+                    } else if !hemostat.store.file_exists(final_path.clone()) {
+                        stries = 6u32
+                    }
+                }
+                if !saved {
+                    fail_item(mut items, idx, "Could not save the finished file. Is the folder writable?".clone())
+                    active = false
+                } else {
+                    let accel = if cpu { "CPU".clone() } else { hemostat.video.vendor_label(hw_use) }
+                    let note = "${hemostat.video.codec_label(is_hevc)} · ${plan.out_w}×${plan.out_h} · $accel"
+                    if plan.audio_kbps > 0u64 {
+                        note.push(" · AAC ${plan.audio_kbps}k")
+                        if items[idx].audio_channels > 2u64 {
+                            note.push(" (${items[idx].audio_channels}ch→stereo)")
+                        }
+                    }
+                    if audio_dropped { note.push(" · audio dropped") }
+                    if plan.fps_reduced { note.push(" · 30 fps") }
+                    items[idx].state = 2u8
+                    items[idx].progress = 1000u32
+                    items[idx].stage = ""
+                    items[idx].error = ""
+                    items[idx].out_path = final_path.clone()
+                    items[idx].out_bytes = actual
+                    items[idx].out_w = plan.out_w
+                    items[idx].out_h = plan.out_h
+                    items[idx].plan_kbps = kbps
+                    items[idx].note = note
+                    active = false
+                }
+            } else {
+                // Overshot the hard cap: lower the bitrate, falling back to CPU, then to a lower resolution.
+                let next_kbps = kbps * target / actual * 97u64 / 100u64
+                if next_kbps >= kbps { next_kbps = kbps * 88u64 / 100u64 }
+                if next_kbps < 32u64 { next_kbps = 32u64 }
+                hemostat.store.remove_file_soft(out_tmp.clone())
+                retry_mode = true
+                if !cpu {
+                    if attempt < 2u32 && kbps > 36u64 {
+                        attempt += 1u32
+                        kbps = next_kbps
+                        pass = 0u8
+                    } else {
+                        // After two GPU attempts, guarantee the cap with exact CPU two-pass.
+                        cpu = true
+                        hw_use = .Cpu
+                        attempt = 1u32
+                        pass = 1u8
+                        kbps = next_kbps
+                        write_status(status_file.clone(), items, false)
+                    }
+                } else {
+                    let cur_long = if plan.out_w >= plan.out_h { plan.out_w } else { plan.out_h }
+                    let want_step = attempt >= 3u32 || kbps <= 36u64
+                    if !want_step {
+                        attempt += 1u32
+                        kbps = next_kbps
+                        pass = 1u8
+                        write_status(status_file.clone(), items, false)
+                    } else {
+                        // Bitrate is at its floor (or CPU retries ran out): step the resolution down and replan.
+                        let stepped = false
+                        let cap = next_res_cap(cur_long)
+                        let cap_try: u32 = 0u32
+                        while cap > 0u64 && !stepped && cap_try < 6u32 {
+                            let rr = try hemostat.core.plan_video_with_cap(probed.duration_ms, probed.width, probed.height, probed.fps_milli, probed.audio_channels, probed.has_audio, probed.hdr, cap, vs)
+                            match rr {
+                                .Ok(np) => {
+                                    if np.out_w < plan.out_w || np.out_h < plan.out_h {
+                                        plan = np
+                                        res_cap = cap
+                                        kbps = plan.video_kbps
+                                        attempt = 1u32
+                                        pass = 1u8
+                                        stepped = true
+                                        // Each resolution step gets a fresh attempt budget.
+                                        guard = 2u32
+                                    } else {
+                                        cap = next_res_cap(cap)
+                                    }
+                                }
+                                .Err(_) => { cap = next_res_cap(cap) },
+                            }
+                        }
+                        if !stepped {
+                            fail_item(mut items, idx, "Could not get under the target. Try a larger size or lower resolution.".clone())
+                            active = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if active {
+        fail_item(mut items, idx, "The encoder took too many attempts. Try a simpler target.".clone())
+    }
+    hemostat.store.remove_file_soft(out_tmp)
+    hemostat.store.remove_tree_soft(temp_dir)
+}
+
+// ---------------------------------------------------------------------------
+// Worker entry
+// ---------------------------------------------------------------------------
+
+fn cancel_pending(mut items: Vec<WItem>) {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].state == 0u8 || items[i].state == 1u8 {
+            items[i].state = 5u8
+            items[i].progress = 0u32
+            items[i].stage = ""
+        }
+        i += 1u64
+    }
+}
+
+fn detect_hw_live(ffmpeg: str, status_file: str, items: Vec<WItem>, cancel_file: str) -> hemostat.video.HwCaps needs { std.sys.Fs, std.sys.Process } {
+    let c = hemostat.video.HwCaps {}
+    if hemostat.store.file_exists(cancel_file.clone()) { return c }
+    write_status(status_file.clone(), items, false)
+    c.h264_nvenc = hemostat.video.hw_test(ffmpeg.clone(), "h264_nvenc")
+    if hemostat.store.file_exists(cancel_file.clone()) { return c }
+    write_status(status_file.clone(), items, false)
+    c.hevc_nvenc = hemostat.video.hw_test(ffmpeg.clone(), "hevc_nvenc")
+    if hemostat.store.file_exists(cancel_file.clone()) { return c }
+    write_status(status_file.clone(), items, false)
+    c.h264_qsv = hemostat.video.hw_test(ffmpeg.clone(), "h264_qsv")
+    if hemostat.store.file_exists(cancel_file.clone()) { return c }
+    write_status(status_file.clone(), items, false)
+    c.hevc_qsv = hemostat.video.hw_test(ffmpeg.clone(), "hevc_qsv")
+    if hemostat.store.file_exists(cancel_file.clone()) { return c }
+    write_status(status_file.clone(), items, false)
+    c.h264_amf = hemostat.video.hw_test(ffmpeg.clone(), "h264_amf")
+    if hemostat.store.file_exists(cancel_file.clone()) { return c }
+    write_status(status_file.clone(), items, false)
+    c.hevc_amf = hemostat.video.hw_test(ffmpeg.clone(), "hevc_amf")
+    c
+}
+
+fn run_worker(job_file: str, status_file: str, cancel_file: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let job_text = hemostat.store.read_text_soft(job_file)
+    let items = parse_job(job_text)
+    if items.len() == 0u64 {
+        write_status(status_file, items, true)
+        return 0u8
+    }
+    let ffmpeg = hemostat.store.ffmpeg_exe()
+    let hw = hemostat.video.HwCaps {}
+    let hw_ready = false
+    write_status(status_file.clone(), items, false)
+    let i: u64 = 0u64
+    while i < items.len() {
+        if hemostat.store.file_exists(cancel_file.clone()) {
+            cancel_pending(mut items)
+            i = items.len()
+            break
+        }
+        if items[i].state == 0u8 {
+            if items[i].kind == 1u8 {
+                if items[i].enc_ix != 1u64 && !hw_ready {
+                    items[i].state = 1u8
+                    items[i].progress = 0u32
+                    items[i].stage = "Checking GPU encoders…"
+                    write_status(status_file.clone(), items, false)
+                    hw = detect_hw_live(ffmpeg.clone(), status_file.clone(), items, cancel_file.clone())
+                    hw_ready = true
+                    if hemostat.store.file_exists(cancel_file.clone()) {
+                        cancel_pending(mut items)
+                        i = items.len()
+                        break
+                    }
+                }
+                process_video(mut items, i, ffmpeg.clone(), status_file.clone(), cancel_file.clone(), hw)
+            } else {
+                process_image(mut items, i, status_file.clone(), cancel_file.clone())
+            }
+        }
+        if items[i].state == 5u8 {
+            cancel_pending(mut items)
+            i = items.len()
+            break
+        }
+        i += 1u64
+    }
+    if hemostat.store.file_exists(cancel_file.clone()) {
+        cancel_pending(mut items)
+    }
+    write_status(status_file, items, true)
+    0u8
+}
+
+pub fn main() -> u8 {
+    // hemostat_worker.exe lives in <app>\engine\bin. Switch to <app> so the relative engine
+    // paths resolve even when the worker is started directly from another working directory.
+    // (When spawned by the UI the CWD is already <app>, so this is a no-op.)
+    provide { std.sys.Host, hemostat.store.ExePaths } {
+        hemostat.store.anchor_worker_dir()
+        let args = std.os.args()
+        if args.len() < 3u64 { return 2u8 }
+        run_worker(args[0].clone(), args[1].clone(), args[2].clone())
+    }
+}

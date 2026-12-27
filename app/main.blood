@@ -1,0 +1,28 @@
+namespace hemostat
+
+/// Hemostat — clamp videos and images under a hard size cap.
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, windesk.Host.Live, hemostat.store.ExePaths } {
+        hemostat.store.anchor_working_dir()
+        let sh = ui.Window.open(1120.0, 640.0, "Hemostat", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let scene = ui.Scene.new<hemostat.controller.Msg>(1120.0, 640.0)
+        let state = hemostat.controller.initial_state()
+        hemostat.controller.load_logo(mut sh, mut state)
+        ui.Window.run_with(
+            mut sh,
+            mut scene,
+            mut state,
+            16u64,
+            |s, mut v| { hemostat.view.draw(s, mut v) },
+            |mut s, move msg, move cmds| {
+                hemostat.controller.handle(mut s, move msg, mut cmds)
+                move cmds
+            },
+        )
+        // Closing the window cancels a running batch and makes sure the detached worker does not outlive the app.
+        hemostat.controller.shutdown(mut state)
+        0u8
+    }
+}

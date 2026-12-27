@@ -1,0 +1,21 @@
+﻿Package {
+    name: "hemostat"
+    version: "0.1.0"
+    entry: "hemostat.main"
+    windows: Windows {
+        icon: "assets/hemostat.ico"
+        product: "Hemostat"
+        description: "Clamp videos and images under a hard size cap."
+        company: "Hemostat"
+        copyright: "Hemostat"
+    }
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "ui.inbox", source: .Blood, allow_ffi: true }, Dep { name: "image", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "windesk", source: .Path { path: "../vendor/windesk" }, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["hemostat_enter_exe_dir", "hemostat_enter_worker_root"]
+        windows: Link {
+            c_sources: ["native/paths.c"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}
+

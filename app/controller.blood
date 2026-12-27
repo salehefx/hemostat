@@ -1,0 +1,906 @@
+﻿/// Hemostat UI state and controller. Heavy work runs in a detached worker process
+/// (`hemsostat_worker.exe`), so this state stays plain data and the UI never blocks.
+namespace hemostat.controller
+
+@derive(Copy, Eq, Show)
+pub enum ToastTone { Info, Ok, Warn, Danger }
+
+pub enum Msg {
+    Tab { tab: hemostat.model.Tab }
+    AddFiles
+    PasteFiles
+    Remove { id: u64 }
+    Start
+    Cancel
+    Poll
+    AnimTick
+    Copy { id: u64 }
+    Show { id: u64 }
+    VideoPreset { ix: u64 }
+    ImagePreset { ix: u64 }
+    TargetText { value: str }
+    Codec { ix: u64 }
+    Resolution { ix: u64 }
+    Encoder { ix: u64 }
+    ToggleAudio
+    ImageEdge { ix: u64 }
+    ImageFormat { ix: u64 }
+    ChooseOutDir
+    ResetOutDir
+    DismissToast
+}
+
+pub struct AppState {
+    pub settings: hemostat.model.Settings = hemostat.model.Settings {}
+    pub items: Vec<hemostat.model.Item> = []
+    pub next_id: u64 = 1u64
+    pub running: bool = false
+    pub run_tab: hemostat.model.Tab = .Videos
+    pub run_dir: str = ""
+    pub status_file: str = ""
+    pub cancel_file: str = ""
+    pub poll_ticks: u64 = 0u64
+    pub saw_status: bool = false
+    pub worker_pid: u32 = 0u32
+    pub last_beat_value: u64 = 0u64
+    pub last_beat_wall_ns: u64 = 0u64
+    pub toast: str = ""
+    pub toast_tone: ToastTone = .Info
+    // Animation clock and one-shot pulses (all zero when idle).
+    pub anim_ns: u64 = 0u64
+    pub anim_scheduled: bool = false
+    pub anim_until: u64 = 0u64
+    pub pulse_start_ns: u64 = 0u64
+    pub pulse_end_ns: u64 = 0u64
+    pub flash_id: u64 = 0u64
+    pub flash_from_ns: u64 = 0u64
+    pub flash_until_ns: u64 = 0u64
+    // Newly added cards get a short warm-up heartbeat (staggered by position).
+    pub add_at_ns: u64 = 0u64
+    pub add_ids: Vec<u64> = []
+    // Toast entrance animation window.
+    pub toast_at_ns: u64 = 0u64
+    pub toast_until_ns: u64 = 0u64
+    // Uploaded header logo texture (ui.ImageId.raw); 0 means fall back to the painted mark.
+    pub logo_id: u32 = 0u32
+}
+
+/// Decodes the bundled Hemostat logo PNG and uploads it as the header texture.
+pub fn load_logo(mut sh: ui.Window, mut s: AppState) needs { ui.WindowHost, std.sys.Fs } {
+    let data = hemostat.store.read_bytes("assets\\logo.png") ?? hemostat.store.read_bytes("app\\assets\\logo.png") ?? Vec.new<u8>()
+    if data.len() == 0u64 { return }
+    let cap = image.Caps { max_pixels: 4000000, max_chunks: 4096 }
+    let img = match (try image.decode(data, cap)) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    if img.w == 0u32 || img.h == 0u32 { return }
+    let id = ui.Window.upload_image(mut sh, img.pixels, img.w.to_u64(), img.h.to_u64())
+    s.logo_id = id.raw
+}
+
+fn ensure_anim(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    if !s.anim_scheduled {
+        s.anim_scheduled = true
+        cmds.after(std.time.millis(16), Msg.AnimTick)
+    }
+}
+
+fn maybe_anim(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    if s.running || std.perf.now_ns() < s.anim_until {
+        ensure_anim(mut s, mut cmds)
+    }
+}
+
+fn config_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(v) => if v.len() > 0u64 { "${v}\\Hemostat".clone() } else { "${hemostat.store.temp_root()}\\Hemostat".clone() },
+        .None => "${hemostat.store.temp_root()}\\Hemostat".clone(),
+    }
+}
+
+fn load_settings(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    let path = "${config_dir()}\\settings.ini"
+    let text = hemostat.store.read_text_soft(path.clone())
+    if text.len() == 0u64 {
+        // Recover from an interrupted atomic save.
+        text = hemostat.store.read_text_soft("${config_dir()}\\settings.ini.tmp")
+    }
+    if text.len() == 0u64 { return }
+    for line in text.split("\n") {
+        let l = line.trim()
+        if l.len() > 0u64 {
+            let eq: i64 = -1i64
+            let i: u64 = 0u64
+            while i < l.len() {
+                if l.byte(i) == '=' { eq = i.to_i64(); break }
+                i += 1u64
+            }
+            if eq > 0i64 {
+                let e = eq.to_u64()
+                let key = l[0u64 .. e].trim()
+                let val = l[e + 1u64 .. l.len()].trim().clone()
+                if key == "out_dir" { s.settings.out_dir = val }
+                else if key == "video_preset" { s.settings.video_preset = std.num.min<u64>(std.num.parse_u64(val) ?? 0u64, 5u64) }
+                else if key == "image_preset" { s.settings.image_preset = std.num.min<u64>(std.num.parse_u64(val) ?? 0u64, 5u64) }
+                else if key == "codec" { s.settings.codec = std.num.min<u64>(std.num.parse_u64(val) ?? 0u64, 2u64) }
+                else if key == "resolution" { s.settings.resolution = std.num.min<u64>(std.num.parse_u64(val) ?? 0u64, 4u64) }
+                else if key == "encoder" { s.settings.encoder = std.num.min<u64>(std.num.parse_u64(val) ?? 0u64, 1u64) }
+                else if key == "image_max_edge" { s.settings.image_max_edge = std.num.min<u64>(std.num.parse_u64(val) ?? 0u64, 4u64) }
+                else if key == "image_format" { s.settings.image_format = std.num.min<u64>(std.num.parse_u64(val) ?? 0u64, 3u64) }
+                else if key == "keep_audio" { s.settings.keep_audio = val == "1" }
+                else if key == "video_custom_text" { if val.len() > 0u64 { s.settings.video_custom_text = val } }
+                else if key == "image_custom_text" { if val.len() > 0u64 { s.settings.image_custom_text = val } }
+            }
+        }
+    }
+}
+
+fn save_settings(s: hemostat.model.Settings) needs { std.sys.Fs, std.sys.Env } {
+    let dir = config_dir()
+    let _ = hemostat.store.ensure_dir(dir.clone())
+    let ka = if s.keep_audio { "1".clone() } else { "0".clone() }
+    let text = "out_dir=${s.out_dir}\nvideo_preset=${s.video_preset}\nvideo_custom_text=${s.video_custom_text}\nimage_preset=${s.image_preset}\nimage_custom_text=${s.image_custom_text}\ncodec=${s.codec}\nresolution=${s.resolution}\nencoder=${s.encoder}\nkeep_audio=${ka}\nimage_max_edge=${s.image_max_edge}\nimage_format=${s.image_format}\n"
+    // Write to a temp file and swap it in, so a crash mid-save cannot truncate settings.
+    let path = "${dir}\\settings.ini"
+    let tmp = "${dir}\\settings.ini.tmp"
+    if hemostat.store.write_bytes(tmp.clone(), std.bytes.of_str(text)) {
+        hemostat.store.remove_file_soft(path.clone())
+        if !hemostat.store.rename_file(tmp.clone(), path.clone()) {
+            let _ = hemostat.store.write_bytes(path, std.bytes.of_str(text))
+            hemostat.store.remove_file_soft(tmp)
+        }
+    }
+}
+
+pub fn initial_state() -> AppState needs { std.sys.Fs, std.sys.Env } {
+    let s = AppState {}
+    load_settings(mut s)
+    s
+}
+
+fn kind_of_tab(tab: hemostat.model.Tab) -> hemostat.model.ItemKind {
+    if tab is .Videos { .Video } else { .Image }
+}
+
+fn set_toast(mut s: AppState, text: str, tone: ToastTone) {
+    s.toast = text.clone()
+    s.toast_tone = tone
+    let now = std.perf.now_ns()
+    s.toast_at_ns = now
+    s.toast_until_ns = now + 260000000u64
+    if s.anim_until < now + 320000000u64 { s.anim_until = now + 320000000u64 }
+}
+
+fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    std.num.parse_u64(text.trim()) ?? fallback
+}
+
+// ---------------------------------------------------------------------------
+// Adding files
+// ---------------------------------------------------------------------------
+
+fn video_ext_list() -> Vec<str> {
+    ["mp4", "mov", "m4v", "mkv", "webm", "avi", "flv", "3gp"]
+}
+
+fn image_ext_list() -> Vec<str> {
+    ["jpg", "jpeg", "png", "webp", "bmp", "gif", "qoi", "ppm"]
+}
+
+fn add_paths(mut s: AppState, paths: Vec<str>, via_paste: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let added_video: u64 = 0
+    let added_image: u64 = 0
+    let skipped: u64 = 0
+    let added_ids = Vec.new<u64>()
+    let i: u64 = 0
+    while i < paths.len() {
+        let path = paths[i].clone()
+        let kind_code = hemostat.core.media_kind(path)
+        if kind_code == 0u8 {
+            skipped += 1u64
+            i += 1u64
+            continue
+        }
+        if hemostat.model.has_path(s.items, path) {
+            skipped += 1u64
+            i += 1u64
+            continue
+        }
+        let id = s.next_id
+        s.next_id += 1u64
+        let size = hemostat.store.file_size(path)
+        let name = hemostat.core.file_name(path)
+        let it = hemostat.model.Item {
+            id
+            path: path.clone()
+            name
+            size_bytes: size
+            state: .Queued
+        }
+        if kind_code == 1u8 {
+            it.kind = .Video
+            match (try hemostat.probe.probe_video(path.clone())) {
+                .Ok(vp) => {
+                    it.width = vp.width
+                    it.height = vp.height
+                    it.duration_ms = vp.duration_ms
+                    it.fps_milli = vp.fps_milli
+                    it.audio_channels = vp.audio_channels
+                    it.has_audio = vp.has_audio
+                    it.hdr = vp.hdr
+                    it.size_bytes = vp.size_bytes
+                    it.probed = true
+                }
+                .Err(err) => {
+                    it.state = .Failed
+                    it.probed = false
+                    it.error = hemostat.probe.describe_probe_error(err)
+                }
+            }
+            added_video += 1u64
+        } else {
+            it.kind = .Image
+            match (try hemostat.probe.probe_image(path.clone())) {
+                .Ok(ip) => {
+                    it.width = ip.width
+                    it.height = ip.height
+                    it.img_format = ip.img_format
+                    it.has_alpha = ip.has_alpha
+                    it.size_bytes = ip.size_bytes
+                    it.probed = true
+                }
+                .Err(err) => {
+                    it.state = .Failed
+                    it.probed = false
+                    it.error = hemostat.probe.describe_probe_error(err)
+                }
+            }
+            added_image += 1u64
+        }
+        s.items.push(it)
+        added_ids.push(id)
+        i += 1u64
+    }
+
+    let added = added_video + added_image
+    if added == 0u64 {
+        if skipped > 0u64 {
+            set_toast(mut s, "Nothing new was added — unsupported or already in the queue.", .Warn)
+        } else {
+            set_toast(mut s, "No files were added.", .Warn)
+        }
+        return
+    }
+    if via_paste {
+        if added_video == 0u64 && added_image > 0u64 && hemostat.model.count_kind(s.items, .Video) == 0u64 {
+            s.settings.tab = .Images
+        } else if added_image == 0u64 && added_video > 0u64 && hemostat.model.count_kind(s.items, .Image) == 0u64 {
+            s.settings.tab = .Videos
+        }
+    }
+    if skipped > 0u64 {
+        set_toast(mut s, "Added $added file(s); $skipped skipped.", .Info)
+    } else {
+        set_toast(mut s, "Added $added file(s).", .Info)
+    }
+    let add_now = std.perf.now_ns()
+    s.add_at_ns = add_now
+    s.add_ids = added_ids
+    if s.anim_until < add_now + 1150000000u64 { s.anim_until = add_now + 1150000000u64 }
+}
+
+fn dialog_add(mut s: AppState, tab: hemostat.model.Tab) needs { windesk.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exts = if tab is .Videos { video_ext_list() } else { image_ext_list() }
+    let title = if tab is .Videos { "Add videos" } else { "Add images" }
+    let opts = windesk.OpenFileOptions {
+        title: .Some(title.clone())
+        prompt: .Some("Add".clone())
+        allows_multiple: true
+        allowed_extensions: exts
+    }
+    let picked = windesk.open_files(opts) catch { _ => return }
+    match picked {
+        .Some(paths) => add_paths(mut s, paths, false),
+        .None => (),
+    }
+}
+
+fn paste_files(mut s: AppState) needs { windesk.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let paths = windesk.clipboard_read_files() catch { _ => return }
+    if paths.len() == 0u64 {
+        set_toast(mut s, "No files on the clipboard. Copy files in Explorer first.", .Info)
+        return
+    }
+    add_paths(mut s, paths, true)
+}
+
+// ---------------------------------------------------------------------------
+// Background worker job files
+// ---------------------------------------------------------------------------
+
+fn job_line(it: hemostat.model.Item, s: AppState) -> str {
+    let od = if s.settings.out_dir.len() > 0u64 { s.settings.out_dir.clone() } else { "-".clone() }
+    if it.kind is .Video {
+        let target = hemostat.model.video_target_bytes(s.settings)
+        let ka = if s.settings.keep_audio { 1u64 } else { 0u64 }
+        let ha = if it.has_audio { 1u64 } else { 0u64 }
+        let hdr = if it.hdr { 1u64 } else { 0u64 }
+        "V|${it.id}|${target}|${it.path}|${s.settings.codec}|${s.settings.resolution}|${s.settings.encoder}|${ka}|${it.width}|${it.height}|${it.duration_ms}|${it.fps_milli}|${it.audio_channels}|${ha}|${hdr}|${od}"
+    } else {
+        let target = hemostat.model.image_target_bytes(s.settings)
+        "I|${it.id}|${target}|${it.path}|${s.settings.image_max_edge}|${s.settings.image_format}|${od}"
+    }
+}
+
+fn reset_run_items(mut s: AppState, tab: hemostat.model.Tab) {
+    let kind = kind_of_tab(tab)
+    let snap_target = if kind is .Video { hemostat.model.video_target_bytes(s.settings) } else { hemostat.model.image_target_bytes(s.settings) }
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].kind == kind {
+            s.items[i].progress = 0u32
+            s.items[i].stage = "Waiting"
+            s.items[i].note = ""
+            s.items[i].out_path = ""
+            s.items[i].out_bytes = 0u64
+            s.items[i].out_w = 0u64
+            s.items[i].out_h = 0u64
+            s.items[i].plan_kbps = 0u64
+            s.items[i].target_bytes = snap_target
+            if s.items[i].probed {
+                s.items[i].state = .Queued
+                s.items[i].error = ""
+            } else {
+                s.items[i].state = .Failed
+                if s.items[i].error.len() == 0u64 { s.items[i].error = "This file could not be read." }
+            }
+        }
+        i += 1u64
+    }
+}
+
+fn build_job_text(s: AppState, kind: hemostat.model.ItemKind) -> (str, u64) {
+    let out = "HEMOSTAT-JOB-1\n"
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].kind == kind && s.items[i].probed && s.items[i].state == .Queued {
+            let line = job_line(s.items[i], s)
+            out.push(line)
+            out.push_byte('\n')
+            count += 1u64
+        }
+        i += 1u64
+    }
+    (out, count)
+}
+
+fn spawn_worker(job_path: str, status_path: str, cancel_path: str, log_path: str) -> u32 needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let worker = hemostat.store.worker_exe()
+    if !hemostat.store.file_exists(worker) { return 0u32 }
+    let cmd = std.sys.command(worker)
+    std.sys.arg(mut cmd, job_path)
+    std.sys.arg(mut cmd, status_path)
+    std.sys.arg(mut cmd, cancel_path)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .File { path: log_path.clone(), append: false }
+        own_group: true
+        reset_sigpipe: true
+        detached: true
+    }
+    match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(child) => match std.sys.IoChild.detach(move child) {
+            .Ok(pid) => pid,
+            .Err(err) => {
+                let std.sys.IoDetachError { child, error, .. } = move err
+                std.sys.IoChild.abort(move child)
+                0u32
+            }
+        },
+        .Err(_) => 0u32,
+    }
+}
+
+/// Best-effort termination of the detached worker (and its FFmpeg child) by PID.
+/// The PID is first matched against tasklist so a recycled PID can never kill another app.
+fn kill_worker(pid: u32) needs { std.sys.Process } {
+    if pid == 0u32 { return }
+    let q = std.sys.command("tasklist")
+    std.sys.arg(mut q, "/FI")
+    std.sys.arg(mut q, "PID eq ${pid}")
+    std.sys.arg(mut q, "/FO")
+    std.sys.arg(mut q, "CSV")
+    std.sys.arg(mut q, "/NH")
+    std.sys.timeout(mut q, 2000000000u64)
+    let found = false
+    match (try std.sys.Process.run_status(q)) {
+        .Ok(o) => {
+            let low = hemostat.core.lower_ascii(o.stdout)
+            if low.split("hemostat_worker.exe").len() > 1u64 { found = true }
+        }
+        .Err(_) => (),
+    }
+    if !found { return }
+    let cmd = std.sys.command("taskkill")
+    std.sys.arg(mut cmd, "/PID")
+    std.sys.arg(mut cmd, "${pid}")
+    std.sys.arg(mut cmd, "/T")
+    std.sys.arg(mut cmd, "/F")
+    std.sys.timeout(mut cmd, 3000000000u64)
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn fail_unfinished(mut s: AppState, message: str) {
+    let kind = kind_of_tab(s.run_tab)
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].kind == kind && (s.items[i].state is .Queued || s.items[i].state is .Running) {
+            s.items[i].state = .Failed
+            s.items[i].stage = ""
+            s.items[i].error = message.clone()
+        }
+        i += 1u64
+    }
+}
+
+fn start_run(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if s.running { return }
+    let tab = s.settings.tab
+    let kind = kind_of_tab(tab)
+    let total = hemostat.model.count_kind(s.items, kind)
+    if total == 0u64 {
+        set_toast(mut s, if tab is .Videos { "Add a video first." } else { "Add an image first." }, .Warn)
+        return
+    }
+    if tab is .Videos {
+        if !hemostat.model.video_target_valid(s.settings) {
+            set_toast(mut s, "Enter a target between 1 and 2000 MB.", .Warn)
+            return
+        }
+        if !hemostat.store.file_exists(hemostat.store.ffmpeg_exe()) || !hemostat.store.file_exists(hemostat.store.ffprobe_exe()) {
+            set_toast(mut s, "The bundled media engine is missing. Re-extract the app folder.", .Danger)
+            return
+        }
+    } else {
+        if !hemostat.model.image_target_valid(s.settings) {
+            set_toast(mut s, "Enter a target between 20 and 100,000 KB.", .Warn)
+            return
+        }
+    }
+    if s.settings.out_dir.len() > 0u64 && !hemostat.store.dir_exists(s.settings.out_dir.clone()) {
+        set_toast(mut s, "The chosen Save-to folder no longer exists. Pick another or press Reset.", .Danger)
+        return
+    }
+    s.run_tab = tab
+    reset_run_items(mut s, tab)
+    let (job_text, job_count) = build_job_text(s, kind)
+    if job_count == 0u64 {
+        s.toast = ""
+        finish_run(mut s)
+        ensure_anim(mut s, mut cmds)
+        return
+    }
+    let nonce = std.perf.now_ns()
+    let dir = "${hemostat.store.temp_root()}\\hemostat\\run-${nonce}"
+    if !hemostat.store.ensure_dir(dir.clone()) {
+        set_toast(mut s, "Could not create a temporary work folder.", .Danger)
+        return
+    }
+    let job_path = "${dir}\\job.txt"
+    let status_path = "${dir}\\status.txt"
+    let cancel_path = "${dir}\\cancel.flag"
+    let log_path = "${dir}\\worker.log"
+    let jb = std.bytes.of_str(job_text)
+    if !hemostat.store.write_bytes(job_path.clone(), jb) {
+        hemostat.store.remove_tree_soft(dir)
+        set_toast(mut s, "Could not write the job file.", .Danger)
+        return
+    }
+    let wid = spawn_worker(job_path, status_path.clone(), cancel_path.clone(), log_path)
+    if wid == 0u32 {
+        hemostat.store.remove_tree_soft(dir)
+        set_toast(mut s, "Could not start the background worker (hemostat_worker.exe). Check the engine folder.", .Danger)
+        return
+    }
+    s.running = true
+    s.run_dir = dir
+    s.status_file = status_path
+    s.cancel_file = cancel_path
+    s.poll_ticks = 0u64
+    s.saw_status = false
+    s.worker_pid = wid
+    s.last_beat_value = 0u64
+    s.last_beat_wall_ns = std.perf.now_ns()
+    s.toast = ""
+    let now = std.perf.now_ns()
+    s.anim_ns = now
+    s.anim_until = now + 650000000u64
+    s.pulse_start_ns = now
+    s.pulse_end_ns = now + 600000000u64
+    s.flash_id = 0u64
+    s.flash_until_ns = 0u64
+    ensure_anim(mut s, mut cmds)
+    cmds.after(std.time.millis(40), Msg.Poll)
+}
+
+fn cancel_run(mut s: AppState) needs { std.sys.Fs } {
+    if !s.running { return }
+    let ok = hemostat.store.write_bytes(s.cancel_file.clone(), std.bytes.of_str("stop"))
+    if ok {
+        set_toast(mut s, "Stopping…", .Info)
+    } else {
+        set_toast(mut s, "Could not signal the worker to stop.", .Warn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Status file application
+// ---------------------------------------------------------------------------
+
+/// Applies one status line. Returns true when the worker signalled the end of the run.
+fn apply_status_line(mut s: AppState, line: str) -> bool {
+    let l = line.trim()
+    if l.len() == 0u64 { return false }
+    let p = l.split("|")
+    if p.len() == 0u64 { return false }
+    let tag = p[0].trim()
+    if tag == "P" && p.len() >= 4u64 {
+        let id = parse_u64_or(p[1], 0u64)
+        match hemostat.model.index_of_id(s.items, id) {
+            .Some(idx) => {
+                s.items[idx].state = .Running
+                s.items[idx].progress = parse_u64_or(p[2], 0u64).to_u32()
+                s.items[idx].stage = p[3].clone()
+            }
+            .None => (),
+        }
+        return false
+    }
+    if tag == "D" && p.len() >= 7u64 {
+        let id = parse_u64_or(p[1], 0u64)
+        match hemostat.model.index_of_id(s.items, id) {
+            .Some(idx) => {
+                let was_done = s.items[idx].state is .Done
+                s.items[idx].state = .Done
+                s.items[idx].progress = 1000u32
+                s.items[idx].stage = ""
+                s.items[idx].error = ""
+                s.items[idx].out_bytes = parse_u64_or(p[2], 0u64)
+                s.items[idx].out_w = parse_u64_or(p[3], 0u64)
+                s.items[idx].out_h = parse_u64_or(p[4], 0u64)
+                s.items[idx].note = p[5].clone()
+                s.items[idx].out_path = p[6].clone()
+                // Flash once per item when it first enters Done; the worker repeats D lines every snapshot.
+                if !was_done {
+                    let done_now = std.perf.now_ns()
+                    s.flash_id = id
+                    s.flash_from_ns = done_now
+                    s.flash_until_ns = done_now + 900000000u64
+                    if s.anim_until < s.flash_until_ns { s.anim_until = s.flash_until_ns }
+                }
+            }
+            .None => (),
+        }
+        return false
+    }
+    if tag == "S" && p.len() >= 4u64 {
+        let id = parse_u64_or(p[1], 0u64)
+        match hemostat.model.index_of_id(s.items, id) {
+            .Some(idx) => {
+                s.items[idx].state = .Skipped
+                s.items[idx].progress = 1000u32
+                s.items[idx].stage = ""
+                s.items[idx].error = ""
+                s.items[idx].out_bytes = parse_u64_or(p[2], 0u64)
+                s.items[idx].out_path = ""
+                s.items[idx].note = p[3].clone()
+            }
+            .None => (),
+        }
+        return false
+    }
+    if tag == "F" && p.len() >= 3u64 {
+        let id = parse_u64_or(p[1], 0u64)
+        match hemostat.model.index_of_id(s.items, id) {
+            .Some(idx) => {
+                s.items[idx].state = .Failed
+                s.items[idx].stage = ""
+                s.items[idx].progress = 0u32
+                s.items[idx].error = p[2].clone()
+            }
+            .None => (),
+        }
+        return false
+    }
+    if tag == "C" && p.len() >= 2u64 {
+        let id = parse_u64_or(p[1], 0u64)
+        match hemostat.model.index_of_id(s.items, id) {
+            .Some(idx) => {
+                s.items[idx].state = .Cancelled
+                s.items[idx].stage = ""
+                s.items[idx].progress = 0u32
+                s.items[idx].error = "Stopped."
+            }
+            .None => (),
+        }
+        return false
+    }
+    if tag == "R" && p.len() >= 2u64 {
+        return parse_u64_or(p[1], 0u64) == 1u64
+    }
+    false
+}
+
+fn finish_run(mut s: AppState) needs { std.sys.Fs } {
+    let now = std.perf.now_ns()
+    s.anim_ns = now
+    s.pulse_start_ns = now
+    s.pulse_end_ns = now + 700000000u64
+    if s.anim_until < now + 950000000u64 { s.anim_until = now + 950000000u64 }
+    let kind = kind_of_tab(s.run_tab)
+    let done: u64 = 0u64
+    let skipped: u64 = 0u64
+    let failed: u64 = 0u64
+    let cancelled: u64 = 0u64
+    let i: u64 = 0
+    while i < s.items.len() {
+        if s.items[i].kind == kind {
+            match s.items[i].state {
+                .Done => done += 1u64,
+                .Skipped => skipped += 1u64,
+                .Failed => failed += 1u64,
+                .Cancelled => cancelled += 1u64,
+                _ => (),
+            }
+        }
+        i += 1u64
+    }
+    s.running = false
+    s.worker_pid = 0u32
+    s.last_beat_value = 0u64
+    s.last_beat_wall_ns = 0u64
+    if s.run_dir.len() > 0u64 {
+        hemostat.store.remove_tree_soft(s.run_dir.clone())
+        s.run_dir = ""
+    }
+    if cancelled > 0u64 && done == 0u64 && failed == 0u64 {
+        set_toast(mut s, "Stopped. Press Clamp to start again.", .Info)
+    } else if failed > 0u64 {
+        set_toast(mut s, "Finished with $failed issue(s). $done clamped, $skipped already fit.", .Warn)
+    } else if done == 0u64 && skipped > 0u64 {
+        set_toast(mut s, "All $skipped file(s) already fit — nothing needed encoding.", .Info)
+    } else if skipped > 0u64 {
+        set_toast(mut s, "Clamped $done file(s); $skipped already fit.", .Ok)
+    } else if cancelled > 0u64 {
+        set_toast(mut s, "Stopped after $done file(s).", .Info)
+    } else {
+        set_toast(mut s, "Clamped $done file(s).", .Ok)
+    }
+}
+
+/// Called after the window closes: stops a running batch, kills the detached worker if it
+/// does not exit promptly, and cleans up the run folder.
+pub fn shutdown(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if s.running {
+        let _ = hemostat.store.write_bytes(s.cancel_file.clone(), std.bytes.of_str("stop"))
+        let ended = false
+        let ticks: u32 = 0u32
+        while ticks < 50u32 && !ended {
+            std.time.sleep(std.time.millis(60))
+            ticks += 1u32
+            let text = hemostat.store.read_text_soft(s.status_file.clone())
+            if text.starts_with("HEMOSTAT-STATUS-1") {
+                for line in text.split("\n") {
+                    let l = line.trim()
+                    if l.starts_with("R|") && parse_u64_or(l[2u64 .. l.len()], 0u64) == 1u64 { ended = true }
+                }
+            }
+        }
+        if !ended {
+            kill_worker(s.worker_pid)
+        }
+        std.time.sleep(std.time.millis(140))
+        s.running = false
+        s.worker_pid = 0u32
+    }
+    if s.run_dir.len() > 0u64 {
+        hemostat.store.remove_tree_soft(s.run_dir.clone())
+        s.run_dir = ""
+    }
+}
+
+/// How long the UI tolerates a silent worker before declaring it dead. Video passes and GPU
+/// probes update the heartbeat every ~200 ms, so 30 s is generous. Image compression can sit
+/// inside one long pure-Blood resize/encode call without a tick, so it gets 5 minutes.
+const BEAT_STALE_NS: u64 = 30000000000u64
+const IMAGE_BEAT_STALE_NS: u64 = 300000000000u64
+
+fn beat_stale_limit(s: AppState) -> u64 {
+    let kind = kind_of_tab(s.run_tab)
+    if kind is .Image { return IMAGE_BEAT_STALE_NS }
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        if s.items[i].kind is .Image && s.items[i].state is .Running {
+            if s.items[i].stage.starts_with("Compressing image") { return IMAGE_BEAT_STALE_NS }
+        }
+        i += 1u64
+    }
+    BEAT_STALE_NS
+}
+
+fn poll_run(mut s: AppState, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !s.running { return }
+    s.poll_ticks += 1u64
+    let text = hemostat.store.read_text_soft(s.status_file.clone())
+    let ended = false
+    if text.starts_with("HEMOSTAT-STATUS-1") {
+        s.saw_status = true
+        for line in text.split("\n") {
+            let l = line.trim()
+            if l.starts_with("B|") {
+                let bv = parse_u64_or(l[2u64 .. l.len()], 0u64)
+                if bv != s.last_beat_value {
+                    s.last_beat_value = bv
+                    s.last_beat_wall_ns = std.perf.now_ns()
+                }
+            } else if apply_status_line(mut s, line) {
+                ended = true
+            }
+        }
+    }
+    if ended {
+        finish_run(mut s)
+        ensure_anim(mut s, mut cmds)
+        return
+    }
+    // Startup grace: ~21 s without any status file, in case antivirus scans the worker binary.
+    if !s.saw_status && s.poll_ticks > 300u64 {
+        fail_unfinished(mut s, "Background worker did not start. Make sure hemostat_worker.exe sits in the engine folder.")
+        kill_worker(s.worker_pid)
+        finish_run(mut s)
+        ensure_anim(mut s, mut cmds)
+        return
+    }
+    // Liveness: once status has been seen, a worker that stops updating its heartbeat is treated as dead.
+    if s.saw_status && s.last_beat_wall_ns > 0u64 && std.perf.now_ns() > s.last_beat_wall_ns + beat_stale_limit(s) {
+        fail_unfinished(mut s, "The background worker stopped responding. Press Clamp to try again.")
+        kill_worker(s.worker_pid)
+        finish_run(mut s)
+        ensure_anim(mut s, mut cmds)
+        return
+    }
+    cmds.after(std.time.millis(70), Msg.Poll)
+}
+
+// ---------------------------------------------------------------------------
+// Message handler
+// ---------------------------------------------------------------------------
+
+fn copy_item(mut s: AppState, id: u64) needs { windesk.Host, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match hemostat.model.index_of_id(s.items, id) {
+        .Some(idx) => {
+            let path = if s.items[idx].out_path.len() > 0u64 { s.items[idx].out_path.clone() } else { s.items[idx].path.clone() }
+            match (try windesk.clipboard_write_files([path])) {
+                .Ok(_) => set_toast(mut s, "File copied — press Ctrl+V in your chat.", .Ok),
+                .Err(_) => set_toast(mut s, "Could not copy the file to the clipboard.", .Danger),
+            }
+        }
+        .None => (),
+    }
+}
+
+fn show_item(mut s: AppState, id: u64) needs { windesk.Host } {
+    match hemostat.model.index_of_id(s.items, id) {
+        .Some(idx) => {
+            let path = if s.items[idx].out_path.len() > 0u64 { s.items[idx].out_path.clone() } else { s.items[idx].path.clone() }
+            match (try windesk.reveal_file(path)) {
+                .Ok(_) => (),
+                .Err(_) => set_toast(mut s, "Could not open this folder in Explorer.", .Warn),
+            }
+        }
+        .None => (),
+    }
+}
+
+fn choose_out_dir(mut s: AppState) needs { windesk.Host } {
+    let opts = windesk.OpenFileOptions {
+        title: .Some("Choose output folder".clone())
+        prompt: .Some("Save here".clone())
+        can_choose_files: false
+        can_choose_directories: true
+        allows_multiple: false
+        allowed_extensions: []
+    }
+    let picked = windesk.open_files(opts) catch { _ => return }
+    match picked {
+        .Some(paths) => if paths.len() > 0u64 { s.settings.out_dir = paths[0].clone() },
+        .None => (),
+    }
+}
+
+pub fn handle(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { windesk.Host, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost } {
+    match msg {
+        .Tab { tab } => if !s.running { s.settings.tab = tab },
+        .AddFiles => if !s.running {
+            let tab = s.settings.tab
+            dialog_add(mut s, tab)
+        },
+        .PasteFiles => if !s.running { paste_files(mut s) },
+        .Remove { id } => if !s.running {
+            let old = std.mem.replace(mut s.items, Vec.new<hemostat.model.Item>())
+            s.items = hemostat.model.with_item(old, id)
+        },
+        .Start => start_run(mut s, mut cmds),
+        .Cancel => cancel_run(mut s),
+        .Poll => poll_run(mut s, mut cmds),
+        .AnimTick => {
+            let now = std.perf.now_ns()
+            s.anim_ns = now
+            if s.running || now < s.anim_until {
+                cmds.after(std.time.millis(16), Msg.AnimTick)
+            } else {
+                s.anim_scheduled = false
+            }
+        },
+        .DismissToast => s.toast = "",
+        .VideoPreset { ix } => if !s.running && ix < hemostat.model.VIDEO_PRESET_COUNT {
+            s.settings.video_preset = ix
+            save_settings(s.settings)
+        },
+        .ImagePreset { ix } => if !s.running && ix < hemostat.model.IMAGE_PRESET_COUNT {
+            s.settings.image_preset = ix
+            save_settings(s.settings)
+        },
+        .TargetText { value } => if !s.running {
+            if s.settings.tab is .Videos {
+                s.settings.video_custom_text = value
+                s.settings.video_preset = 5u64
+            } else {
+                s.settings.image_custom_text = value
+                s.settings.image_preset = 5u64
+            }
+            save_settings(s.settings)
+        },
+        .Codec { ix } => if !s.running && ix < 3u64 {
+            s.settings.codec = ix
+            save_settings(s.settings)
+        },
+        .Resolution { ix } => if !s.running && ix < 5u64 {
+            s.settings.resolution = ix
+            save_settings(s.settings)
+        },
+        .Encoder { ix } => if !s.running && ix < 2u64 {
+            s.settings.encoder = ix
+            save_settings(s.settings)
+        },
+        .ToggleAudio => if !s.running {
+            s.settings.keep_audio = !s.settings.keep_audio
+            save_settings(s.settings)
+        },
+        .ImageEdge { ix } => if !s.running && ix < 5u64 {
+            s.settings.image_max_edge = ix
+            save_settings(s.settings)
+        },
+        .ImageFormat { ix } => if !s.running && ix < 4u64 {
+            s.settings.image_format = ix
+            save_settings(s.settings)
+        },
+        .ChooseOutDir => if !s.running {
+            choose_out_dir(mut s)
+            save_settings(s.settings)
+        },
+        .ResetOutDir => if !s.running {
+            s.settings.out_dir = ""
+            save_settings(s.settings)
+        },
+        .Copy { id } => copy_item(mut s, id),
+        .Show { id } => { show_item(mut s, id) },
+    }
+    maybe_anim(mut s, mut cmds)
+}

@@ -1,0 +1,871 @@
+/// Blood-themed native UI for Hemostat.
+namespace hemostat.view
+
+const C_BG: u32 = 0x08080A
+const C_PANEL: u32 = 0x0F0F12
+const C_PANEL_BORDER: u32 = 0x262329
+const C_CARD: u32 = 0x151519
+const C_CARD_RUN: u32 = 0x181116
+const C_CARD_BORDER: u32 = 0x27242B
+const C_BORDER: u32 = 0x2F2B33
+const C_RED: u32 = 0xDC1F3A
+const C_RED_HI: u32 = 0x2A3246
+const C_RED_HOT: u32 = 0xF42B46
+const C_RED_DEEP: u32 = 0x8F1226
+const C_TEXT: u32 = 0xF4F0EB
+const C_MUTED: u32 = 0xA19B95
+const C_FAINT: u32 = 0x726C68
+const C_OK: u32 = 0x7CCD8E
+const C_WARN: u32 = 0xE6B25C
+const C_DANGER: u32 = 0xFF707B
+
+fn col(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn f_reg(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_REGULAR) }
+fn f_med(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MEDIUM) }
+fn f_semi(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_SEMIBOLD) }
+fn f_bold(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_BOLD) }
+fn f_mono(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_MONO) }
+fn f_nums(pt: f32) -> ui.Font { ui.Font.sized(pt, ui.FACE_TABULAR_MONO) }
+
+fn txt(mut v: ui.View<hemostat.controller.Msg>, font: ui.Font, hex: u32) -> ui.StyleId {
+    v.style(ui.Style { font, color: .Some(col(hex)) })
+}
+
+fn cut_bytes(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = text.floor_char_boundary(max)
+    "${text[0u64 .. end]}…"
+}
+
+/// Shortens long paths in the middle, keeping the drive/start and the final folder name.
+fn ellipsis_mid(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    if max < 10u64 { return cut_bytes(text, max) }
+    let keep = max - 1u64
+    let head_n = keep * 42u64 / 100u64
+    let tail_n = keep - head_n
+    let h_end = text.floor_char_boundary(head_n)
+    let t_start = text.len() - tail_n
+    let ts = t_start
+    while ts < text.len() && !text.is_char_boundary(ts) { ts += 1u64 }
+    if ts <= h_end { return cut_bytes(text, max) }
+    "${text[0u64 .. h_end]}…${text[ts .. text.len()]}"
+}
+
+fn same_kind(tab: hemostat.model.Tab, kind: hemostat.model.ItemKind) -> bool {
+    (tab is .Videos && kind is .Video) || (tab is .Images && kind is .Image)
+}
+
+// ---------------------------------------------------------------------------
+// Motion helpers: a capillary progress bar and one-shot heartbeat pulses
+// ---------------------------------------------------------------------------
+
+fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn absf(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+fn bump(t: f32, center: f32, width: f32) -> f32 {
+    let v = 1.0 - absf(t - center) / width
+    if v < 0.0 { 0.0 } else { v }
+}
+
+/// Two quick beats: "lub-dub", then rest.
+fn beat(t: f32) -> f32 {
+    let a = bump(t, 0.20, 0.17)
+    let b = bump(t, 0.47, 0.13) * 0.72
+    if a > b { a } else { b }
+}
+
+fn vessel_dot(mut c: ui.canvas.Ctx, x: f32, y: f32, width: f32, ink: ui.Color) {
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + 0.05, y), ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND })
+}
+
+fn paint_vessel(mut c: ui.canvas.Ctx, w: f32, frac: f32, t_ns: u64, retry: bool) {
+    let y: f32 = 10.0
+    let x0: f32 = 9.0
+    let x1: f32 = w - 9.0
+    if x1 - x0 < 12.0 { return }
+    let f = clamp01(frac)
+    let fx = x0 + (x1 - x0) * f
+    let track = col(if retry { 0x302416 } else { 0x2B1018 })
+    let fill = col(if retry { 0xD99B3C } else { 0xC8172F })
+    let sheen = col(if retry { 0xFFD58A } else { 0xF7445C })
+    let cell_a = col(if retry { 0xFFF1C7 } else { 0xFFA3B2 })
+    let cell_b = col(if retry { 0x8F5A12 } else { 0xA71028 })
+    let pulse_c = col(if retry { 0xFFD27A } else { 0xFF7C90 })
+
+    // Vessel wall (the empty track).
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), ui.canvas.StrokeStyle { width: 6.0, ink: track, caps: ui.CAP_ROUND })
+
+    if f > 0.001 {
+        // Blood column.
+        let end = if fx > x0 + 0.5 { fx } else { x0 + 0.5 }
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(end, y), ui.canvas.StrokeStyle { width: 6.0, ink: fill, caps: ui.CAP_ROUND })
+        if end - x0 > 10.0 {
+            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x0 + 2.0, y - 1.25), ui.canvas.Pt.new(end - 2.0, y - 1.25), ui.canvas.StrokeStyle { width: 1.3, ink: sheen.with_alpha(0.62), caps: ui.CAP_ROUND })
+        }
+    }
+
+    if f < 0.999 {
+        // Tiny red cells drifting through the filled part.
+        if fx - x0 > 26.0 {
+            let period = if retry { 700000000u64 } else { 1600000000u64 }
+            let phase = (t_ns % period).to_f32() / period.to_f32()
+            let travel = fx - x0 - 16.0
+            let i: u64 = 0
+            while i < 3u64 {
+                let p = phase + i.to_f32() * 0.33333
+                if p >= 1.0 { p -= 1.0 }
+                let cx = x0 + 8.0 + p * travel
+                vessel_dot(mut c, cx, y, 3.2, cell_a.with_alpha(0.94))
+                vessel_dot(mut c, cx, y, 1.15, cell_b)
+                i += 1u64
+            }
+        }
+        // Heartbeat at the leading edge, visible from the very first frame (even at 0%).
+        let period = if retry { 460000000u64 } else { 1000000000u64 }
+        let pp = (t_ns % period).to_f32() / period.to_f32()
+        let radius = 4.0 + 4.0 * pp
+        let alpha = (1.0 - pp) * 0.58 + 0.06
+        ui.canvas.Ctx.ring(mut c, ui.canvas.Pt.new(fx, y), radius, 0.0, 6.2831855, 1.0, ui.canvas.StrokeStyle { width: 1.25, ink: pulse_c.with_alpha(alpha) })
+        vessel_dot(mut c, fx, y, 2.6, pulse_c.with_alpha(0.85))
+    }
+}
+
+fn capillary_bar(mut v: ui.View<hemostat.controller.Msg>, width: f32, frac: f32, t_ns: u64, retry: bool) {
+    let w = if width < 48.0 { 48.0 } else { width }
+    v.canvas("vessel", ui.Size { w: w, h: 20.0 }, |mut c, _| { paint_vessel(mut c, w, frac, t_ns, retry) })
+}
+
+// ---------------------------------------------------------------------------
+// Custom Blood controls
+// ---------------------------------------------------------------------------
+
+fn chip(mut v: ui.View<hemostat.controller.Msg>, key: str, label: str, selected: bool, enabled: bool, compact: bool, move msg: hemostat.controller.Msg) {
+    let h = if compact { 31.0 } else { 34.0 }
+    let bg = if !enabled { 0x121114 } else if selected { C_RED } else { 0x19181C }
+    let hover = if !enabled { 0x121114 } else if selected { C_RED_HOT } else { 0x252229 }
+    let press = if !enabled { 0x121114 } else if selected { C_RED_DEEP } else { 0x2F2A33 }
+    let border = if !enabled { 0x201D23 } else if selected { 0xE63A52 } else { C_BORDER }
+    let fg = if !enabled { C_FAINT } else if selected { 0xFFFFFF } else { 0xDAD5D0 }
+    let cst = v.style(ui.Style {
+        bg: .Some(col(bg))
+        hover_bg: .Some(col(hover))
+        pressed_bg: .Some(col(press))
+        border_w: 1.0
+        border: .Some(col(border))
+        radius: 9.0
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: cst, gap: 0.0 }, |mut v| {
+        if enabled { v.on_click(move msg) }
+        let ts = v.style(ui.Style { font: f_semi(if compact { 11.5 } else { 12.5 }), color: .Some(col(fg)) })
+        v.text("t", label, ts)
+    })
+}
+
+fn button(mut v: ui.View<hemostat.controller.Msg>, key: str, label: str, enabled: bool, fill: bool, kind: u8, move msg: hemostat.controller.Msg) {
+    // kind: 0 primary, 1 secondary, 2 danger-ghost
+    let bg = if !enabled { 0x17151A } else if kind == 0u8 { C_RED } else if kind == 1u8 { 0x1A181D } else { 0x1A1216 }
+    let hover = if !enabled { 0x17151A } else if kind == 0u8 { C_RED_HOT } else if kind == 1u8 { 0x27242B } else { 0x2A1820 }
+    let press = if !enabled { 0x17151A } else if kind == 0u8 { C_RED_DEEP } else if kind == 1u8 { 0x322E37 } else { 0x3A1B26 }
+    let border = if !enabled { 0x232026 } else if kind == 0u8 { 0xEA3A53 } else if kind == 1u8 { 0x39343D } else { 0x4A2530 }
+    let fg = if !enabled { C_FAINT } else if kind == 0u8 { 0xFFFFFF } else if kind == 1u8 { 0xE9E4DF } else { 0xFF9AA4 }
+    let st = v.style(ui.Style {
+        bg: .Some(col(bg))
+        hover_bg: .Some(col(hover))
+        pressed_bg: .Some(col(press))
+        border_w: 1.0
+        border: .Some(col(border))
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    v.row(key, ui.Box { w: if fill { .Fill } else { .Hug }, h: .Fixed { pt: 42.0 }, align: .Center, justify: .Center, style: st, gap: 0.0 }, |mut v| {
+        if enabled { v.on_click(move msg) }
+        let ts = v.style(ui.Style { font: if kind == 0u8 { f_bold(13.5) } else { f_semi(12.5) }, color: .Some(col(fg)) })
+        v.text("t", label, ts)
+    })
+}
+
+fn small_button(mut v: ui.View<hemostat.controller.Msg>, key: str, label: str, enabled: bool, move msg: hemostat.controller.Msg) {
+    let bg = if enabled { 0x1A181D } else { 0x141317 }
+    let hover = if enabled { 0x27242B } else { 0x141317 }
+    let press = if enabled { 0x322E37 } else { 0x141317 }
+    let border = if enabled { 0x39343D } else { 0x222027 }
+    let fg = if enabled { 0xE9E4DF } else { C_FAINT }
+    let st = v.style(ui.Style {
+        bg: .Some(col(bg))
+        hover_bg: .Some(col(hover))
+        pressed_bg: .Some(col(press))
+        border_w: 1.0
+        border: .Some(col(border))
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st, gap: 0.0 }, |mut v| {
+        if enabled { v.on_click(move msg) }
+        let ts = v.style(ui.Style { font: f_semi(11.0), color: .Some(col(fg)) })
+        v.text("t", label, ts)
+    })
+}
+
+fn mini_action(mut v: ui.View<hemostat.controller.Msg>, key: str, label: str, move msg: hemostat.controller.Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(col(0x1E1C22))
+        hover_bg: .Some(col(0x34222B))
+        pressed_bg: .Some(col(0x42232F))
+        border_w: 1.0
+        border: .Some(col(0x343039))
+        radius: 7.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 27.0 }, align: .Center, justify: .Center, style: st, gap: 0.0 }, |mut v| {
+        v.on_click(move msg)
+        let ts = v.style(ui.Style { font: f_semi(11.0), color: .Some(col(0xEDE7E2)) })
+        v.text("t", label, ts)
+    })
+}
+
+fn close_x(mut v: ui.View<hemostat.controller.Msg>, enabled: bool, id: u64) {
+    let st = v.style(ui.Style {
+        bg: .Some(col(0x000000).with_alpha(0.0))
+        hover_bg: .Some(col(0x34151E))
+        pressed_bg: .Some(col(0x4A1A26))
+        radius: 7.0
+    })
+    v.col("x", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: st }, |mut v| {
+        if enabled { v.on_click(hemostat.controller.Msg.Remove { id }) }
+        let ts = v.style(ui.Style { font: f_reg(16.0), color: .Some(col(if enabled { C_MUTED } else { 0x3D393F })) })
+        v.text("t", "×", ts)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Header
+// ---------------------------------------------------------------------------
+
+fn draw_tab(mut v: ui.View<hemostat.controller.Msg>, key: str, label: str, selected: bool, enabled: bool, tab: hemostat.model.Tab) {
+    let bg = if selected { C_RED } else { 0x00000000 }
+    let hover = if selected { C_RED_HOT } else { 0x211E25 }
+    let press = if selected { C_RED_DEEP } else { 0x2C2831 }
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(bg, if selected { 1.0 } else { 0.0 }))
+        hover_bg: .Some(col(hover))
+        pressed_bg: .Some(col(press))
+        radius: 8.0
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 98.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: st }, |mut v| {
+        if enabled { v.on_click(hemostat.controller.Msg.Tab { tab }) }
+        let ts = v.style(ui.Style { font: f_semi(12.5), color: .Some(col(if selected { 0xFFFFFF } else { C_MUTED })) })
+        v.text("t", label, ts)
+    })
+}
+
+/// Hemostat mark: a drop pinched at the neck by two clamp jaws (same shape as the app icon).
+fn logo_tri(mut c: ui.canvas.Ctx, k: f32, ax: f32, ay: f32, bx: f32, by: f32, ink: ui.Color) {
+    let cx: f32 = 128.0
+    let cy: f32 = 88.0
+    ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(cx * k, cy * k), ui.canvas.Pt.new(ax * k, ay * k), ui.canvas.Pt.new(bx * k, by * k), ink, 0u32)
+}
+
+fn paint_logo(mut c: ui.canvas.Ctx, w: f32) {
+    let k = w / 256.0
+    let ink = col(0xFFF8F4)
+    // Lower bulb of the drop.
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(128.0 * k, 176.0 * k), ui.canvas.Pt.new(128.04 * k, 176.0 * k), ui.canvas.StrokeStyle { width: 104.0 * k, ink, caps: ui.CAP_ROUND })
+    // Upper droplet: smooth fan around the boundary.
+    logo_tri(mut c, k, 131.6, 52.0, 128.0, 40.0, ink)
+    logo_tri(mut c, k, 140.5, 64.1, 131.6, 52.0, ink)
+    logo_tri(mut c, k, 151.8, 76.4, 140.5, 64.1, ink)
+    logo_tri(mut c, k, 162.6, 89.0, 151.8, 76.4, ink)
+    logo_tri(mut c, k, 170.0, 102.0, 162.6, 89.0, ink)
+    logo_tri(mut c, k, 149.0, 106.5, 170.0, 102.0, ink)
+    logo_tri(mut c, k, 128.0, 108.0, 149.0, 106.5, ink)
+    logo_tri(mut c, k, 107.0, 106.5, 128.0, 108.0, ink)
+    logo_tri(mut c, k, 86.0, 102.0, 107.0, 106.5, ink)
+    logo_tri(mut c, k, 93.4, 89.0, 86.0, 102.0, ink)
+    logo_tri(mut c, k, 104.2, 76.4, 93.4, 89.0, ink)
+    logo_tri(mut c, k, 115.5, 64.1, 104.2, 76.4, ink)
+    logo_tri(mut c, k, 124.4, 52.0, 115.5, 64.1, ink)
+    logo_tri(mut c, k, 128.0, 40.0, 124.4, 52.0, ink)
+    // Clamp jaws either side of the neck.
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(35.5 * k, 113.5 * k), ui.canvas.Pt.new(74.5 * k, 113.5 * k), ui.canvas.StrokeStyle { width: 27.0 * k, ink, caps: ui.CAP_ROUND })
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(181.5 * k, 113.5 * k), ui.canvas.Pt.new(220.5 * k, 113.5 * k), ui.canvas.StrokeStyle { width: 27.0 * k, ink, caps: ui.CAP_ROUND })
+}
+
+fn draw_header(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controller.Msg>) {
+    let pulse = if s.pulse_end_ns > s.pulse_start_ns && s.anim_ns >= s.pulse_start_ns && s.anim_ns < s.pulse_end_ns {
+        let t = (s.anim_ns - s.pulse_start_ns).to_f32() / (s.pulse_end_ns - s.pulse_start_ns).to_f32()
+        beat(t)
+    } else { 0.0 }
+    let brand_bg = v.style(ui.Style {
+        bg: .Some(ui.Color.mix_srgb(col(C_RED), col(C_RED_HOT), pulse))
+        radius: 10.0
+        scale: 1.0 + 0.22 * pulse
+        shadow_blur: 26.0 * pulse
+        shadow_alpha: 0.55 * pulse
+        shadow_dy: 3.0 * pulse
+    })
+    // The Hemostat app icon (clamped media card) doubles as the header mark; it beats on batch start and finish.
+    let logo_st = v.style(ui.Style {
+        scale: 1.0 + 0.20 * pulse
+        shadow_blur: 22.0 * pulse
+        shadow_alpha: 0.6 * pulse
+        shadow_dy: 3.0 * pulse
+    })
+    let title_st = v.style(ui.Style { font: f_bold(19.0), color: .Some(col(C_TEXT)) })
+    let tag_st = v.style(ui.Style { font: f_reg(11.0), color: .Some(col(C_MUTED)) })
+    let tabwrap = v.style(ui.Style { bg: .Some(col(0x111014)), border_w: 1.0, border: .Some(col(0x262329)), radius: 11.0, pad: ui.Insets.all(4.0) })
+    v.row("header", ui.Box { gap: 12.0, align: .Center, h: .Fixed { pt: 48.0 } }, |mut v| {
+        if s.logo_id != 0u32 {
+            v.col("mark", ui.Box { w: .Fixed { pt: 42.0 }, h: .Fixed { pt: 42.0 }, align: .Center, justify: .Center }, |mut v| {
+                v.image_styled("logo", ui.Size { w: 42.0, h: 42.0 }, ui.ImageId { raw: s.logo_id }, logo_st)
+            })
+        } else {
+            v.col("mark", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: brand_bg }, |mut v| {
+                v.canvas("logo", ui.Size { w: 38.0, h: 38.0 }, |mut c, _| { paint_logo(mut c, 38.0) })
+            })
+        }
+        v.col("names", ui.Box { w: .Hug, gap: 1.0 }, |mut v| {
+            v.text("name", "HEMOSTAT", title_st)
+            v.text("tag", "Clamp it down. Ship it fast.", tag_st)
+        })
+        v.spacer("flex", .Fill, .Fixed { pt: 1.0 })
+        v.row("tabs", ui.Box { w: .Hug, gap: 3.0, align: .Center, style: tabwrap }, |mut v| {
+            draw_tab(mut v, "tv", "Videos", s.settings.tab is .Videos, !s.running, .Videos)
+            draw_tab(mut v, "ti", "Images", s.settings.tab is .Images, !s.running, .Images)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Queue
+// ---------------------------------------------------------------------------
+
+fn status_color(state: hemostat.model.ItemState) -> u32 {
+    match state {
+        .Done => C_OK,
+        .Running => 0xFF5D74,
+        .Skipped => 0xC9B7A7,
+        .Failed => C_DANGER,
+        .Cancelled => C_WARN,
+        .Queued => C_MUTED,
+    }
+}
+
+fn status_label(state: hemostat.model.ItemState) -> str {
+    match state {
+        .Done => "DONE",
+        .Running => "ENCODING",
+        .Skipped => "ALREADY FITS",
+        .Failed => "FAILED",
+        .Cancelled => "STOPPED",
+        .Queued => "QUEUED",
+    }
+}
+
+fn draw_item(s: hemostat.controller.AppState, ix: u64, mut v: ui.View<hemostat.controller.Msg>) {
+    let id = s.items[ix].id
+    let kind = s.items[ix].kind
+    let state = s.items[ix].state
+    let size_bytes = s.items[ix].size_bytes
+    let progress = s.items[ix].progress
+    let out_bytes = s.items[ix].out_bytes
+    let target = if s.items[ix].target_bytes > 0u64 {
+        s.items[ix].target_bytes
+    } else if kind is .Video {
+        hemostat.model.video_target_bytes(s.settings)
+    } else {
+        hemostat.model.image_target_bytes(s.settings)
+    }
+    let is_running = state is .Running
+    let is_failed = state is .Failed
+    let base_bg = col(if is_running { C_CARD_RUN } else { C_CARD })
+    let base_bd = col(if is_running { 0x5A1D2D } else if is_failed { 0x4B222A } else { C_CARD_BORDER })
+    let card_bg_c = base_bg
+    let card_bd_c = base_bd
+    let flash_prog: f32 = 2.0
+    let flash_ft: f32 = 0.0
+    if s.flash_id == id && s.flash_until_ns > s.anim_ns {
+        let span = if s.flash_until_ns > s.flash_from_ns { s.flash_until_ns - s.flash_from_ns } else { 900000000u64 }
+        let el = if s.anim_ns > s.flash_from_ns { s.anim_ns - s.flash_from_ns } else { 0u64 }
+        flash_prog = clamp01(el.to_f32() / span.to_f32())
+        flash_ft = 1.0 - flash_prog
+        card_bg_c = ui.Color.mix_srgb(base_bg, col(0x17462B), flash_ft * 0.95)
+        card_bd_c = ui.Color.mix_srgb(base_bd, col(C_OK), flash_ft)
+    }
+    let squeeze = if flash_prog <= 1.0 { bump(flash_prog, 0.22, 0.30) } else { 0.0 }
+
+    // Add entrance: the new card blooms in from the left while its badge gives one strong heartbeat.
+    let add_t: f32 = 2.0
+    if s.add_ids.len() > 0u64 && s.add_at_ns > 0u64 {
+        let lim = if s.add_ids.len() > 64u64 { 64u64 } else { s.add_ids.len() }
+        let pos: u64 = 0u64
+        let found = false
+        while pos < lim {
+            if s.add_ids[pos] == id { found = true; break }
+            pos += 1u64
+        }
+        if found {
+            let delay = if pos < 5u64 { pos * 90000000u64 } else { 360000000u64 }
+            let start = s.add_at_ns + delay
+            if s.anim_ns <= start {
+                add_t = 0.0
+            } else {
+                let el = s.anim_ns - start
+                if el < 680000000u64 { add_t = el.to_f32() / 680000000.0 } else { add_t = 2.0 }
+            }
+        }
+    }
+    let add_active = add_t <= 1.0
+    let add_entry = if add_active { clamp01(add_t / 0.40) } else { 1.0 }
+    let add_eased = 1.0 - (1.0 - add_entry) * (1.0 - add_entry)
+    let warm = if add_active { 1.0 - add_t } else { 0.0 }
+    if add_active {
+        card_bg_c = ui.Color.mix_srgb(card_bg_c, col(0x451423), warm * 0.92)
+        card_bd_c = ui.Color.mix_srgb(card_bd_c, col(C_RED_HOT), warm)
+    }
+    let add_beat = if add_active { bump(add_t, 0.27, 0.36) } else { 0.0 }
+    let card_scale = (if add_active { 0.952 + 0.048 * add_eased } else { 1.0 }) - 0.045 * squeeze
+    let card_opacity = if add_active { 0.28 + 0.72 * add_eased } else { 1.0 }
+    let card_glow = if flash_ft > 0.0 { flash_ft } else { if add_active { warm * 0.6 } else { 0.0 } }
+    let cst = v.style(ui.Style {
+        bg: .Some(card_bg_c)
+        border_w: 1.0
+        border: .Some(card_bd_c)
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 12.0)
+        scale: card_scale
+        opacity: card_opacity
+        anchor_x: 0.0
+        anchor_y: 0.5
+        shadow_blur: 22.0 * card_glow
+        shadow_alpha: 0.42 * card_glow
+    })
+    v.col_ix(ix, ui.Box { style: cst, gap: 9.0 }, |mut v| {
+        v.row("main", ui.Box { gap: 12.0, align: .Center }, |mut v| {
+            let tag_bg = if kind is .Video { 0x2B1119 } else { 0x2A1622 }
+            let tag_bd = if kind is .Video { 0x541C2B } else { 0x512438 }
+            let tag_bg_c = if add_active { ui.Color.mix_srgb(col(tag_bg), col(C_RED), warm * 0.95) } else { col(tag_bg) }
+            let tag_bd_c = if add_active { ui.Color.mix_srgb(col(tag_bd), col(0xFF8A9C), warm) } else { col(tag_bd) }
+            let tag_st = v.style(ui.Style {
+                bg: .Some(tag_bg_c)
+                border_w: 1.0
+                border: .Some(tag_bd_c)
+                radius: 10.0
+                scale: 1.0 + 0.22 * add_beat
+                shadow_blur: 22.0 * add_beat
+                shadow_alpha: 0.5 * add_beat
+                shadow_dy: 2.0 * add_beat
+            })
+            v.col("kind", ui.Box { w: .Fixed { pt: 42.0 }, h: .Fixed { pt: 42.0 }, align: .Center, justify: .Center, style: tag_st }, |mut v| {
+                let ks = v.style(ui.Style { font: f_bold(10.0), color: .Some(col(if kind is .Video { 0xFF6D82 } else { 0xFF93A8 })) })
+                v.text("t", if kind is .Video { "VID" } else { "IMG" }, ks)
+            })
+            // Name + metadata
+            let name_s = cut_bytes(s.items[ix].name, 58u64)
+            let meta_s = if kind is .Video {
+                if s.items[ix].probed {
+                    "${s.items[ix].width}×${s.items[ix].height} · ${hemostat.core.format_duration(s.items[ix].duration_ms)} · ${hemostat.core.format_bytes(size_bytes)}"
+                } else {
+                    hemostat.core.format_bytes(size_bytes)
+                }
+            } else {
+                if s.items[ix].probed {
+                    "${s.items[ix].width}×${s.items[ix].height} · ${hemostat.core.format_bytes(size_bytes)} · ${hemostat.probe.image_format_label(s.items[ix].img_format)}"
+                } else {
+                    hemostat.core.format_bytes(size_bytes)
+                }
+            }
+            let name_st = v.style(ui.Style { font: f_semi(13.5), color: .Some(col(C_TEXT)) })
+            let meta_st = v.style(ui.Style { font: f_reg(11.0), color: .Some(col(C_MUTED)) })
+            v.col("info", ui.Box { w: .Fill, gap: 2.0 }, |mut v| {
+                v.text("name", name_s, name_st)
+                v.text("meta", meta_s, meta_st)
+            })
+            // Right summary
+            let main_right = if is_running {
+                "${progress / 10u32}%"
+            } else if state is .Done || state is .Skipped {
+                hemostat.core.format_bytes(out_bytes)
+            } else if state is .Failed {
+                "FAILED"
+            } else if state is .Cancelled {
+                "STOPPED"
+            } else {
+                "QUEUED"
+            }
+            let sub_right = if is_running {
+                "of ${hemostat.core.format_bytes(target)}"
+            } else if state is .Done {
+                "target ${hemostat.core.format_bytes(target)}"
+            } else if state is .Skipped {
+                "already fits"
+            } else if state is .Queued {
+                "→ ${hemostat.core.format_bytes(target)}"
+            } else {
+                ""
+            }
+            let fg = status_color(state)
+            let rr_st = v.style(ui.Style { font: f_nums(14.0), color: .Some(col(fg)) })
+            let rs_st = v.style(ui.Style { font: f_reg(10.0), color: .Some(col(C_FAINT)) })
+            v.col("right", ui.Box { w: .Hug, gap: 2.0, align: .End }, |mut v| {
+                v.text("main", main_right, rr_st)
+                if sub_right.len() > 0u64 { v.text("sub", sub_right, rs_st) }
+            })
+            close_x(mut v, !s.running, id)
+        })
+
+        if is_running {
+            let frac = progress.to_f32() / 1000.0
+            let stage = s.items[ix].stage.clone()
+            let retry = stage.starts_with("Re-clamping")
+            let shown = if stage.len() > 0u64 { stage } else { "Working…".clone() }
+            // v.width() is the window viewport; the card's inner width is viewport minus root/panel/card chrome.
+            let cw_raw = v.width() - 462.0
+            let cw = if cw_raw < 64.0 { 64.0 } else { cw_raw }
+            capillary_bar(mut v, cw, frac, s.anim_ns, retry)
+            let st_st = v.style(ui.Style { font: f_reg(11.0), color: .Some(col(if retry { 0xE8C48B } else { C_MUTED })) })
+            let pc_st = v.style(ui.Style { font: f_nums(11.0), color: .Some(col(if retry { C_WARN } else { 0xFF8B9C })) })
+            v.row("runrow", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                v.text("stage", cut_bytes(shown, 64u64), st_st)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                v.text("pct", "${progress / 10u32}%", pc_st)
+            })
+        } else if state is .Done || state is .Skipped {
+            let target_s = hemostat.core.format_bytes(target)
+            let pct_saved = if size_bytes > out_bytes && size_bytes > 0u64 && out_bytes > 0u64 {
+                (size_bytes - out_bytes) * 100u64 / size_bytes
+            } else { 0u64 }
+            let line = if state is .Done {
+                let note = s.items[ix].note.clone()
+                if pct_saved > 0u64 { "$note · saved $pct_saved%" } else { note }
+            } else {
+                "Original kept — already under $target_s.".clone()
+            }
+            let info_st = v.style(ui.Style { font: f_reg(11.0), color: .Some(col(if state is .Done { C_MUTED } else { 0xB3A69D })) })
+            v.row("resultrow", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                v.text("info", cut_bytes(line, 78u64), info_st)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                mini_action(mut v, "copy", "Copy", hemostat.controller.Msg.Copy { id })
+                mini_action(mut v, "show", "Show", hemostat.controller.Msg.Show { id })
+            })
+        } else if is_failed {
+            let err = cut_bytes(s.items[ix].error, 130u64)
+            let est = v.style(ui.Style { font: f_reg(11.5), color: .Some(col(C_DANGER)) })
+            v.text("err", err, est)
+        } else if state is .Cancelled {
+            let est = v.style(ui.Style { font: f_reg(11.0), color: .Some(col(C_WARN)) })
+            v.text("err", "Stopped before finishing.", est)
+        }
+    })
+}
+
+fn draw_queue(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controller.Msg>) {
+    let tab = s.settings.tab
+    let kind = if tab is .Videos { hemostat.model.ItemKind.Video } else { hemostat.model.ItemKind.Image }
+    let count = hemostat.model.count_kind(s.items, kind)
+    let target = if tab is .Videos { hemostat.model.video_target_bytes(s.settings) } else { hemostat.model.image_target_bytes(s.settings) }
+    let (total_bytes, _) = hemostat.model.total_size(s.items, kind, target)
+    let panel_st = v.style(ui.Style { bg: .Some(col(C_PANEL)), border_w: 1.0, border: .Some(col(C_PANEL_BORDER)), radius: 16.0, pad: ui.Insets.all(16.0) })
+    v.col("queue", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: panel_st }, |mut v| {
+        // Panel header
+        let qtitle_st = v.style(ui.Style { font: f_bold(14.0), color: .Some(col(C_TEXT)) })
+        let qmeta_st = v.style(ui.Style { font: f_reg(11.0), color: .Some(col(C_MUTED)) })
+        let count_txt = if tab is .Videos { "$count video(s)" } else { "$count image(s)" }
+        let sum_txt = if count > 0u64 {
+            let t = hemostat.core.format_bytes(target)
+            "${hemostat.core.format_bytes(total_bytes)} total · target $t each"
+        } else { "No files yet".clone() }
+        v.row("qhead", ui.Box { gap: 10.0, align: .Center }, |mut v| {
+            v.text("title", "Queue", qtitle_st)
+            v.text("count", count_txt, qmeta_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            button(mut v, "paste", "Paste", !s.running, false, 1u8, hemostat.controller.Msg.PasteFiles)
+            button(mut v, "add", if tab is .Videos { "+ Add videos" } else { "+ Add images" }, !s.running, false, 1u8, hemostat.controller.Msg.AddFiles)
+        })
+        v.text("sum", sum_txt, qmeta_st)
+
+        // List or empty state
+        if count == 0u64 {
+            let empty_st = v.style(ui.Style { bg: .Some(col(0x0C0C0F)), border_w: 1.5, border: .Some(col(0x4A1A29)), radius: 14.0, pad: ui.Insets.all(24.0) })
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, justify: .Center, style: empty_st }, |mut v| {
+                let e1 = v.style(ui.Style { font: f_bold(22.0), color: .Some(col(C_TEXT)) })
+                let e2 = v.style(ui.Style { font: f_reg(12.5), color: .Some(col(C_MUTED)) })
+                let e3 = v.style(ui.Style { font: f_mono(10.5), color: .Some(col(C_FAINT)) })
+                let diamond_bg = v.style(ui.Style { bg: .Some(col(0x2A1019)), border_w: 1.0, border: .Some(col(0x5A1E30)), radius: 16.0 })
+                v.col("glyph", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 56.0 }, align: .Center, justify: .Center, style: diamond_bg }, |mut v| {
+                    let gs = v.style(ui.Style { font: f_bold(26.0), color: .Some(col(0xFF5D74)) })
+                    v.text("g", "+", gs)
+                })
+                v.text("h", if tab is .Videos { "Give big videos a smaller pulse." } else { "Make every image lightweight." }, e1)
+                v.text("p", if tab is .Videos { "Pick one or more videos, set a size cap, and Hemostat clamps them under it." } else { "Pick one or more images, set a size cap, and Hemostat shrinks them under it." }, e2)
+                v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+                button(mut v, "empty_add", if tab is .Videos { "Add videos" } else { "Add images" }, !s.running, false, 0u8, hemostat.controller.Msg.AddFiles)
+                v.text("tip", "or press Ctrl+V to paste files copied in Explorer", e3)
+                v.text("formats", if tab is .Videos { "MP4 · MOV · MKV · WEBM · AVI · 3GP" } else { "JPEG · PNG · WEBP · BMP · GIF · QOI" }, e3)
+            })
+        } else {
+            v.scroll("queue_scroll", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+                let i: u64 = 0
+                while i < s.items.len() {
+                    if same_kind(tab, s.items[i].kind) {
+                        draw_item(s, i, mut v)
+                    }
+                    i += 1u64
+                }
+            })
+        }
+
+        // Destination row: default beside each original, optional shared folder.
+        let dir_txt = if s.settings.out_dir.len() == 0u64 { "Beside original".clone() } else { ellipsis_mid(s.settings.out_dir.clone(), 44u64) }
+        let sv_lbl = v.style(ui.Style { font: f_semi(10.5), color: .Some(col(C_FAINT)) })
+        let sv_val = v.style(ui.Style { font: f_reg(11.5), color: .Some(col(if s.settings.out_dir.len() == 0u64 { C_MUTED } else { 0xE8DEE1 })) })
+        v.row("saveto", ui.Box { w: .Fill, gap: 8.0, align: .Center, h: .Fixed { pt: 30.0 } }, |mut v| {
+            v.text("lbl", "SAVE TO", sv_lbl)
+            v.text("dir", dir_txt, sv_val)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            small_button(mut v, "change_dir", "Change…", !s.running, hemostat.controller.Msg.ChooseOutDir)
+            if s.settings.out_dir.len() > 0u64 {
+                small_button(mut v, "reset_dir", "Reset", !s.running, hemostat.controller.Msg.ResetOutDir)
+            }
+        })
+
+        // Toast banner
+        if s.toast.len() > 0u64 {
+            let tone = s.toast_tone
+            let tbg = if tone is .Ok { 0x10231A } else if tone is .Warn { 0x261D0F } else if tone is .Danger { 0x2A1116 } else { 0x16151B }
+            let tbd = if tone is .Ok { 0x25533C } else if tone is .Warn { 0x5C451A } else if tone is .Danger { 0x6C2532 } else { 0x322E39 }
+            let tfg = if tone is .Ok { C_OK } else if tone is .Warn { C_WARN } else if tone is .Danger { C_DANGER } else { 0xDDD7D2 }
+            let ta = if s.toast_until_ns > s.toast_at_ns && s.anim_ns > s.toast_at_ns {
+                clamp01((s.anim_ns - s.toast_at_ns).to_f32() / (s.toast_until_ns - s.toast_at_ns).to_f32())
+            } else if s.anim_ns <= s.toast_at_ns { 0.0 } else { 1.0 }
+            let te = 1.0 - (1.0 - ta) * (1.0 - ta)
+            let tst = v.style(ui.Style {
+                bg: .Some(col(tbg))
+                border_w: 1.0
+                border: .Some(col(tbd))
+                radius: 10.0
+                pad: ui.Insets.xy(12.0, 8.0)
+                opacity: te
+                scale: 0.94 + 0.06 * te
+                anchor_y: 1.0
+            })
+            v.row("toast", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: tst }, |mut v| {
+                let ts = v.style(ui.Style { font: f_med(12.0), color: .Some(col(tfg)) })
+                v.text("msg", cut_bytes(s.toast, 120u64), ts)
+                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                let ds = v.style(ui.Style { font: f_reg(14.0), color: .Some(col(tfg)) })
+                let dst = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(col(0x3A1A24)), pressed_bg: .Some(col(0x4E202D)), radius: 6.0 })
+                v.row("dismiss", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: dst }, |mut v| {
+                    v.on_click(hemostat.controller.Msg.DismissToast)
+                    v.text("t", "×", ds)
+                })
+            })
+        }
+
+        // Action bar
+        let valid = if tab is .Videos { hemostat.model.video_target_valid(s.settings) } else { hemostat.model.image_target_valid(s.settings) }
+        let running_label = if tab is .Videos { "Clamping videos…" } else { "Clamping images…" }
+        let start_label = if count == 0u64 { "Nothing to clamp".clone() }
+            else if tab is .Videos { if count == 1u64 { "Clamp 1 video".clone() } else { "Clamp $count videos".clone() } }
+            else { if count == 1u64 { "Clamp 1 image".clone() } else { "Clamp $count images".clone() } }
+        let btn_label = if s.running { running_label.clone() } else { start_label }
+        let hint_st = v.style(ui.Style { font: f_reg(11.0), color: .Some(col(C_FAINT)) })
+        v.row("actions", ui.Box { gap: 10.0, align: .Center, h: .Fixed { pt: 46.0 } }, |mut v| {
+            v.text("hint", if s.running { "You can keep using the app — encoding continues in the background." } else if count > 0u64 && !valid { "Check the target value on the right." } else { "" }, hint_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            if s.running {
+                button(mut v, "stop", "Stop", true, false, 2u8, hemostat.controller.Msg.Cancel)
+            }
+            button(mut v, "start", cut_bytes(btn_label, 26u64), !s.running && count > 0u64 && valid, false, 0u8, hemostat.controller.Msg.Start)
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Settings panel
+// ---------------------------------------------------------------------------
+
+fn section(mut v: ui.View<hemostat.controller.Msg>, key: str, label: str) {
+    let bar = v.style(ui.Style { bg: .Some(col(C_RED)), radius: 2.0 })
+    let ts = v.style(ui.Style { font: f_semi(10.5), color: .Some(col(C_FAINT)) })
+    v.row(key, ui.Box { gap: 7.0, align: .Center, h: .Fixed { pt: 14.0 } }, |mut v| {
+        v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 10.0 }, style: bar })
+        v.text("t", label, ts)
+    })
+}
+
+fn note(mut v: ui.View<hemostat.controller.Msg>, key: str, text: str, hex: u32) {
+    let ts = v.style(ui.Style { font: f_reg(11.0), color: .Some(col(hex)) })
+    v.text(key, text, ts)
+}
+
+fn draw_video_settings(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controller.Msg>) {
+    let running = s.running
+    let en = !running
+    let custom = s.settings.video_preset == 5u64
+    section(mut v, "sec_target", "FIT UNDER")
+    let ix0: u64 = 0
+    while ix0 < 6u64 {
+        let key = "vp_row_${ix0 / 2u64}"
+        let sel_a = s.settings.video_preset == ix0
+        let sel_b = s.settings.video_preset == ix0 + 1u64
+        let nm_a = hemostat.model.video_preset_name(ix0)
+        let nm_b = hemostat.model.video_preset_name(ix0 + 1u64)
+        v.row(key, ui.Box { gap: 8.0 }, |mut v| {
+            chip(mut v, "a", nm_a, sel_a, en, false, hemostat.controller.Msg.VideoPreset { ix: ix0 })
+            chip(mut v, "b", nm_b, sel_b, en, false, hemostat.controller.Msg.VideoPreset { ix: ix0 + 1u64 })
+        })
+        ix0 += 2u64
+    }
+    if custom {
+        let fldbg = v.style(ui.Style { font: f_nums(13.0), color: .Some(col(C_TEXT)) })
+        v.row("custom_row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+            v.spacer("before", .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+            v.field("custom_video", "MB (1–2000)", s.settings.video_custom_text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 } }) { move value =>
+                hemostat.controller.Msg.TargetText { value: move value }
+            }
+            let us = v.style(ui.Style { font: f_semi(12.5), color: .Some(col(C_MUTED)) })
+            v.text("unit", "MB", us)
+        })
+        if hemostat.model.video_target_valid(s.settings) {
+            note(mut v, "target_note", "Every video will fit under ${hemostat.core.format_bytes(hemostat.model.video_target_bytes(s.settings))}.", C_MUTED)
+        } else {
+            note(mut v, "target_note", "Enter a whole number from 1 to 2000 MB.", C_DANGER)
+        }
+    } else {
+        note(mut v, "target_note", "Every video will fit under ${hemostat.core.format_bytes(hemostat.model.video_target_bytes(s.settings))}.", C_MUTED)
+    }
+
+    section(mut v, "sec_codec", "CODEC")
+    let codec_hint = if s.settings.codec == 2u64 { "H.265 saves more space, but some players need extra codecs." } else { "Auto uses H.264 for maximum compatibility." }
+    v.row("codec_row", ui.Box { gap: 8.0 }, |mut v| {
+        chip(mut v, "c0", "Auto", s.settings.codec == 0u64, en, true, hemostat.controller.Msg.Codec { ix: 0u64 })
+        chip(mut v, "c1", "H.264", s.settings.codec == 1u64, en, true, hemostat.controller.Msg.Codec { ix: 1u64 })
+        chip(mut v, "c2", "H.265", s.settings.codec == 2u64, en, true, hemostat.controller.Msg.Codec { ix: 2u64 })
+    })
+    note(mut v, "codec_note", codec_hint, C_FAINT)
+
+    section(mut v, "sec_res", "RESOLUTION")
+    v.row("res_row", ui.Box { gap: 5.0 }, |mut v| {
+        chip(mut v, "r0", "Auto", s.settings.resolution == 0u64, en, true, hemostat.controller.Msg.Resolution { ix: 0u64 })
+        chip(mut v, "r1", "Source", s.settings.resolution == 1u64, en, true, hemostat.controller.Msg.Resolution { ix: 1u64 })
+        chip(mut v, "r2", "1080p", s.settings.resolution == 2u64, en, true, hemostat.controller.Msg.Resolution { ix: 2u64 })
+        chip(mut v, "r3", "720p", s.settings.resolution == 3u64, en, true, hemostat.controller.Msg.Resolution { ix: 3u64 })
+        chip(mut v, "r4", "480p", s.settings.resolution == 4u64, en, true, hemostat.controller.Msg.Resolution { ix: 4u64 })
+    })
+    note(mut v, "res_note", "Auto steps down only when the target needs it.", C_FAINT)
+
+    section(mut v, "sec_enc", "ENCODER")
+    v.row("enc_row", ui.Box { gap: 8.0 }, |mut v| {
+        chip(mut v, "e0", "Auto (GPU)", s.settings.encoder == 0u64, en, true, hemostat.controller.Msg.Encoder { ix: 0u64 })
+        chip(mut v, "e1", "CPU exact", s.settings.encoder == 1u64, en, true, hemostat.controller.Msg.Encoder { ix: 1u64 })
+    })
+
+    section(mut v, "sec_audio", "AUDIO")
+    let audio_st = v.style(ui.Style { bg: .Some(col(0x121116)), border_w: 1.0, border: .Some(col(0x27232C)), radius: 10.0, pad: ui.Insets.xy(12.0, 6.0) })
+    v.row("audio_row", ui.Box { w: .Fill, style: audio_st, align: .Center, gap: 8.0, h: .Fixed { pt: 44.0 } }, |mut v| {
+        let l = v.style(ui.Style { font: f_med(12.0), color: .Some(col(if s.settings.keep_audio { C_TEXT } else { C_FAINT })) })
+        v.text("label", "Keep audio track", l)
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        ui.kit.switch(mut v, "audio_sw", "", s.settings.keep_audio, hemostat.controller.Msg.ToggleAudio, .Dark)
+    })
+}
+
+fn draw_image_settings(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controller.Msg>) {
+    let running = s.running
+    let en = !running
+    let custom = s.settings.image_preset == 5u64
+    section(mut v, "isec_target", "FIT UNDER")
+    let ix0: u64 = 0
+    while ix0 < 6u64 {
+        let key = "ip_row_${ix0 / 2u64}"
+        let sel_a = s.settings.image_preset == ix0
+        let sel_b = s.settings.image_preset == ix0 + 1u64
+        let nm_a = hemostat.model.image_preset_name(ix0)
+        let nm_b = hemostat.model.image_preset_name(ix0 + 1u64)
+        v.row(key, ui.Box { gap: 8.0 }, |mut v| {
+            chip(mut v, "a", nm_a, sel_a, en, false, hemostat.controller.Msg.ImagePreset { ix: ix0 })
+            chip(mut v, "b", nm_b, sel_b, en, false, hemostat.controller.Msg.ImagePreset { ix: ix0 + 1u64 })
+        })
+        ix0 += 2u64
+    }
+    if custom {
+        v.row("icustom_row", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+            v.spacer("before", .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 })
+            v.field("custom_image", "KB (20–100000)", s.settings.image_custom_text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 } }) { move value =>
+                hemostat.controller.Msg.TargetText { value: move value }
+            }
+            let us = v.style(ui.Style { font: f_semi(12.5), color: .Some(col(C_MUTED)) })
+            v.text("unit", "KB", us)
+        })
+        if hemostat.model.image_target_valid(s.settings) {
+            note(mut v, "itarget_note", "Every image will fit under ${hemostat.core.format_bytes(hemostat.model.image_target_bytes(s.settings))}.", C_MUTED)
+        } else {
+            note(mut v, "itarget_note", "Enter a whole number from 20 to 100,000 KB.", C_DANGER)
+        }
+    } else {
+        note(mut v, "itarget_note", "Every image will fit under ${hemostat.core.format_bytes(hemostat.model.image_target_bytes(s.settings))}.", C_MUTED)
+    }
+
+    section(mut v, "isec_edge", "MAX DIMENSION")
+    v.row("edge_row", ui.Box { gap: 5.0 }, |mut v| {
+        chip(mut v, "m0", "Source", s.settings.image_max_edge == 0u64, en, true, hemostat.controller.Msg.ImageEdge { ix: 0u64 })
+        chip(mut v, "m1", "2560", s.settings.image_max_edge == 1u64, en, true, hemostat.controller.Msg.ImageEdge { ix: 1u64 })
+        chip(mut v, "m2", "1920", s.settings.image_max_edge == 2u64, en, true, hemostat.controller.Msg.ImageEdge { ix: 2u64 })
+        chip(mut v, "m3", "1280", s.settings.image_max_edge == 3u64, en, true, hemostat.controller.Msg.ImageEdge { ix: 3u64 })
+        chip(mut v, "m4", "800", s.settings.image_max_edge == 4u64, en, true, hemostat.controller.Msg.ImageEdge { ix: 4u64 })
+    })
+    note(mut v, "edge_note", "Longest side, in pixels. Images are never upscaled.", C_FAINT)
+
+    section(mut v, "isec_fmt", "FORMAT")
+    v.row("fmt_row", ui.Box { gap: 6.0 }, |mut v| {
+        chip(mut v, "f0", "Auto", s.settings.image_format == 0u64, en, true, hemostat.controller.Msg.ImageFormat { ix: 0u64 })
+        chip(mut v, "f1", "JPEG", s.settings.image_format == 1u64, en, true, hemostat.controller.Msg.ImageFormat { ix: 1u64 })
+        chip(mut v, "f2", "PNG", s.settings.image_format == 2u64, en, true, hemostat.controller.Msg.ImageFormat { ix: 2u64 })
+        chip(mut v, "f3", "WebP", s.settings.image_format == 3u64, en, true, hemostat.controller.Msg.ImageFormat { ix: 3u64 })
+    })
+    let fmt_note = if s.settings.image_format == 1u64 {
+        "JPEG: photos, no transparency. Quality is searched for the best fit under the cap.".clone()
+    } else if s.settings.image_format == 2u64 {
+        "PNG: lossless, keeps transparency. Fits the cap by resizing.".clone()
+    } else if s.settings.image_format == 3u64 {
+        "WebP: lossless, keeps transparency. Fits the cap by resizing.".clone()
+    } else {
+        "Auto: JPEG for photos, PNG or lossless WebP for graphics with transparency.".clone()
+    }
+    note(mut v, "fmt_note", fmt_note, C_FAINT)
+}
+
+fn draw_settings(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controller.Msg>) {
+    let panel_st = v.style(ui.Style { bg: .Some(col(C_PANEL)), border_w: 1.0, border: .Some(col(C_PANEL_BORDER)), radius: 16.0 })
+    v.col("settings", ui.Box { w: .Fixed { pt: 336.0 }, h: .Fill, style: panel_st }, |mut v| {
+        v.scroll("settings_scroll", ui.Box { h: .Fill, gap: 7.0, pad: ui.Insets.xy(14.0, 12.0) }, |mut v| {
+            let hst = v.style(ui.Style { font: f_bold(15.0), color: .Some(col(C_TEXT)) })
+            v.col("shead", ui.Box { gap: 1.0 }, |mut v| {
+                v.text("title", if s.settings.tab is .Videos { "Clamp settings" } else { "Image settings" }, hst)
+            })
+            if s.settings.tab is .Videos {
+                draw_video_settings(s, mut v)
+            } else {
+                draw_image_settings(s, mut v)
+            }
+        })
+    })
+}
+
+/// Root draw entry called by the UI loop.
+pub fn draw(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controller.Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(col(C_BG)), pad: ui.Insets.xy(24.0, 18.0) })
+    v.col("root", ui.Box { h: .Fill, w: .Fill, gap: 14.0, style: root_st }, |mut v| {
+        draw_header(s, mut v)
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }, |mut v| {
+            draw_queue(s, mut v)
+            draw_settings(s, mut v)
+        })
+    })
+}

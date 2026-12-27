@@ -1,0 +1,362 @@
+﻿/// Video encoding plans: hardware detection, FFmpeg argument builders, progress and log parsing.
+namespace hemostat.video
+
+@derive(Copy, Eq, Show)
+pub enum HwVendor { Cpu, Nvenc, Qsv, Amf }
+
+@derive(Copy, Show)
+pub struct HwCaps {
+    pub h264_nvenc: bool = false
+    pub hevc_nvenc: bool = false
+    pub h264_qsv: bool = false
+    pub hevc_qsv: bool = false
+    pub h264_amf: bool = false
+    pub hevc_amf: bool = false
+}
+
+pub fn hw_caps_none() -> HwCaps { HwCaps {} }
+
+pub fn hardware_available(c: HwCaps) -> bool {
+    c.h264_nvenc || c.hevc_nvenc || c.h264_qsv || c.hevc_qsv || c.h264_amf || c.hevc_amf
+}
+
+pub fn hw_test(ffmpeg: str, encoder: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(ffmpeg)
+    std.sys.arg(mut cmd, "-hide_banner")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    std.sys.arg(mut cmd, "-nostdin")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "lavfi")
+    std.sys.arg(mut cmd, "-i")
+    std.sys.arg(mut cmd, "color=c=black:s=256x144:r=30:d=0.2")
+    std.sys.arg(mut cmd, "-c:v")
+    std.sys.arg(mut cmd, encoder)
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "null")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, 7000000000u64)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    if out.timed_out { return false }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// Tests which hardware encoders really work on this machine (not just compiled in).
+pub fn detect_hw(ffmpeg: str) -> HwCaps needs { std.sys.Process } {
+    let c = HwCaps {}
+    c.h264_nvenc = hw_test(ffmpeg, "h264_nvenc")
+    c.hevc_nvenc = hw_test(ffmpeg, "hevc_nvenc")
+    c.h264_qsv = hw_test(ffmpeg, "h264_qsv")
+    c.hevc_qsv = hw_test(ffmpeg, "hevc_qsv")
+    c.h264_amf = hw_test(ffmpeg, "h264_amf")
+    c.hevc_amf = hw_test(ffmpeg, "hevc_amf")
+    c
+}
+
+pub fn choose_vendor(c: HwCaps, is_hevc: bool) -> HwVendor {
+    if is_hevc {
+        if c.hevc_nvenc { return .Nvenc }
+        if c.hevc_qsv { return .Qsv }
+        if c.hevc_amf { return .Amf }
+    } else {
+        if c.h264_nvenc { return .Nvenc }
+        if c.h264_qsv { return .Qsv }
+        if c.h264_amf { return .Amf }
+    }
+    .Cpu
+}
+
+pub fn vendor_label(hw: HwVendor) -> str {
+    match hw {
+        .Cpu => "CPU"
+        .Nvenc => "NVIDIA"
+        .Qsv => "Intel Quick Sync"
+        .Amf => "AMD"
+    }
+}
+
+pub fn encoder_name(is_hevc: bool, cpu: bool, hw: HwVendor) -> str {
+    if cpu { return if is_hevc { "libx265" } else { "libx264" } }
+    match hw {
+        .Nvenc => if is_hevc { "hevc_nvenc" } else { "h264_nvenc" }
+        .Qsv => if is_hevc { "hevc_qsv" } else { "h264_qsv" }
+        .Amf => if is_hevc { "hevc_amf" } else { "h264_amf" }
+        .Cpu => if is_hevc { "libx265" } else { "libx264" }
+    }
+}
+
+pub fn codec_label(is_hevc: bool) -> str { if is_hevc { "H.265" } else { "H.264" } }
+
+/// Video filter chain: high-quality scale, yuv420p, and HDR-to-SDR tone mapping when needed.
+pub fn video_filter(plan: hemostat.core.VideoPlan) -> str {
+    if plan.hdr {
+        "scale=${plan.out_w}:${plan.out_h}:flags=lanczos,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+    } else {
+        "scale=${plan.out_w}:${plan.out_h}:flags=lanczos,format=yuv420p"
+    }
+}
+
+fn push_common(mut a: std.Vec<str>, source: str, plan: hemostat.core.VideoPlan) {
+    a.push("-hide_banner")
+    a.push("-nostdin")
+    a.push("-y")
+    a.push("-loglevel")
+    a.push("error")
+    a.push("-stats_period")
+    a.push("0.25")
+    a.push("-progress")
+    a.push("pipe:1")
+    a.push("-i")
+    a.push(source.clone())
+    a.push("-map")
+    a.push("0:v:0")
+    a.push("-vf")
+    a.push(video_filter(plan))
+    if plan.fps_reduced {
+        a.push("-r")
+        a.push("30")
+    }
+}
+
+fn push_audio_and_mux(mut a: std.Vec<str>, plan: hemostat.core.VideoPlan, out_path: str) {
+    if plan.audio_kbps > 0u64 {
+        a.push("-map")
+        a.push("0:a:0?")
+        a.push("-c:a")
+        a.push("aac")
+        a.push("-b:a")
+        a.push("${plan.audio_kbps}k")
+        a.push("-ac")
+        if plan.audio_mono { a.push("1") } else { a.push("2") }
+    } else {
+        a.push("-an")
+    }
+    a.push("-movflags")
+    a.push("+faststart")
+    a.push("-map_metadata")
+    a.push("-1")
+    a.push("-map_chapters")
+    a.push("-1")
+    a.push("-sn")
+    a.push("-dn")
+    a.push("-max_muxing_queue_size")
+    a.push("1024")
+    a.push("-f")
+    a.push("mp4")
+    a.push(out_path.clone())
+}
+
+/// Builds the complete FFmpeg argument vector for one pass.
+/// CPU: pass = 1 (analysis) or 2 (final). GPU: pass = 0 (single final pass).
+pub fn encode_args(
+    source: str,
+    plan: hemostat.core.VideoPlan,
+    kbps: u64,
+    is_hevc: bool,
+    cpu: bool,
+    hw: HwVendor,
+    pass: u8,
+    passlog: str,
+    out_tmp: str,
+) -> std.Vec<str> {
+    let a = std.Vec.new<str>()
+    push_common(mut a, source, plan)
+    let final_pass = if cpu { pass == 2u8 } else { true }
+    let rate = "${kbps}k"
+    let burst = "${kbps * 2u64}k"
+    if cpu {
+        a.push("-c:v")
+        a.push(if is_hevc { "libx265" } else { "libx264" })
+        a.push("-preset")
+        a.push("fast")
+        if !is_hevc {
+            a.push("-profile:v")
+            a.push("high")
+        }
+        a.push("-b:v")
+        a.push(rate)
+        a.push("-pass")
+        a.push(if pass == 1u8 { "1" } else { "2" })
+        a.push("-passlogfile")
+        a.push(passlog.clone())
+        a.push("-pix_fmt")
+        a.push("yuv420p")
+        if is_hevc {
+            a.push("-x265-params")
+            a.push("log-level=error")
+            if final_pass {
+                a.push("-tag:v")
+                a.push("hvc1")
+            }
+        }
+        if !final_pass {
+            a.push("-an")
+            a.push("-f")
+            a.push("null")
+            a.push("-")
+        } else {
+            push_audio_and_mux(mut a, plan, out_tmp)
+        }
+    } else {
+        a.push("-c:v")
+        a.push(encoder_name(is_hevc, false, hw))
+        match hw {
+            .Nvenc => {
+                a.push("-preset"); a.push("p4")
+                a.push("-tune"); a.push("hq")
+                a.push("-rc"); a.push("vbr")
+                a.push("-b:v"); a.push(rate)
+                a.push("-maxrate"); a.push("${kbps}k")
+                a.push("-bufsize"); a.push(burst)
+            }
+            .Qsv => {
+                a.push("-preset"); a.push("medium")
+                a.push("-b:v"); a.push(rate)
+                a.push("-maxrate"); a.push("${kbps}k")
+                a.push("-bufsize"); a.push(burst)
+            }
+            .Amf => {
+                a.push("-quality"); a.push("balanced")
+                a.push("-rc"); a.push("vbr_peak")
+                a.push("-b:v"); a.push(rate)
+                a.push("-maxrate"); a.push("${kbps}k")
+                a.push("-bufsize"); a.push(burst)
+            }
+            .Cpu => {
+                a.push("-b:v"); a.push(rate)
+            }
+        }
+        if is_hevc {
+            a.push("-tag:v")
+            a.push("hvc1")
+        }
+        push_audio_and_mux(mut a, plan, out_tmp)
+    }
+    a
+}
+
+/// Extracts the raw progress position (microseconds), permille (0..1000) and speed text.
+pub fn parse_progress_raw(text: str, duration_ms: u64) -> (u64, u32, str) {
+    let cur_us: u64 = 0u64
+    let speed: str = ""
+    for line in text.split("\n") {
+        let l = line.trim()
+        if l.starts_with("out_time_us=") {
+            let v = std.num.parse_u64(l[12..l.len()].trim()) ?? cur_us
+            cur_us = v
+        } else if l.starts_with("out_time_ms=") {
+            // FFmpeg reports microseconds in both fields.
+            if cur_us == 0u64 {
+                let v = std.num.parse_u64(l[12..l.len()].trim()) ?? 0u64
+                cur_us = v
+            }
+        } else if l.starts_with("speed=") {
+            let v = l[6..l.len()].trim()
+            if v.len() > 0u64 && !v.starts_with("N/A") { speed = v.clone() }
+        }
+    }
+    let total_us = duration_ms * 1000u64
+    let frac: u32 = if total_us == 0u64 {
+        0u32
+    } else {
+        let f = cur_us * 1000u64 / total_us
+        if f > 1000u64 { 1000u32 } else { f.to_u32() }
+    }
+    (cur_us, frac, speed)
+}
+
+/// Extracts the last `out_time_us` (microseconds) and `speed` from an FFmpeg progress file.
+pub fn parse_progress(text: str, duration_ms: u64) -> (u32, str) {
+    let (_, frac, speed) = parse_progress_raw(text, duration_ms)
+    (frac, speed)
+}
+
+/// Last non-empty, non-error line of FFmpeg stderr for concise UI messages.
+pub fn log_tail(text: str) -> str {
+    let last: str = ""
+    for line in text.split("\n") {
+        let l = line.trim()
+        if l.len() > 0u64 { last = l.clone() }
+    }
+    if last.len() == 0u64 { return "" }
+    if last.len() > 180u64 {
+        let start = last.floor_char_boundary(last.len() - 180u64)
+        return last[start .. last.len()].clone()
+    }
+    last
+}
+
+test "log tail truncation keeps utf8 boundaries" {
+    let text = "ok\n"
+    text.push("a")
+    let i: u64 = 0u64
+    while i < 120u64 {
+        text.push("é")
+        i += 1u64
+    }
+    text.push("\n")
+    let tail = log_tail(text)
+    assert tail.len() <= 180u64
+    assert tail.len() > 0u64
+    assert tail.ends_with("é")
+}
+
+/// Combines pass progress into overall 0..1000 progress. CPU pass 1 takes 45%, pass 2 the rest.
+pub fn overall_progress(frac: u32, pass: u8, cpu: bool) -> u32 {
+    if !cpu { return frac }
+    if pass == 1u8 { return frac * 45u32 / 100u32 }
+    450u32 + frac * 55u32 / 100u32
+}
+
+test "progress parser reads microsecond output" {
+    let text = "frame=12\nfps=24\nout_time_us=1500000\nout_time_ms=1500000\nspeed=1.25x\nprogress=continue\nframe=24\nout_time_us=3000000\nspeed=1.5x\nprogress=end\n"
+    let (frac, speed) = parse_progress(text, 6000u64)
+    assert frac == 500u32
+    assert speed == "1.5x"
+    assert overall_progress(500u32, 2u8, true) == 725u32
+    assert overall_progress(500u32, 0u8, false) == 500u32
+    assert parse_progress("out_time_us=N/A\n", 1000u64).0 == 0u32
+    let (raw_us, raw_frac, _sp) = parse_progress_raw("out_time_us=49900\nspeed=0.1x\n", 60000000u64)
+    assert raw_us == 49900u64 && raw_frac == 0u32
+}
+
+test "encode args: CPU two-pass and QSV single-pass" {
+    let plan = hemostat.core.VideoPlan {
+        video_kbps: 2500u64, audio_kbps: 128u64, duration_ms: 6000u64, out_w: 1920u64, out_h: 1080u64,
+        out_fps_milli: 30000u64, src_fps_milli: 30000u64, hdr: false,
+        target_bytes: 20000000u64, audio_mono: false, scaled: false, fps_reduced: false,
+    }
+    let p1 = encode_args("in.mp4", plan, 2500u64, false, true, .Cpu, 1u8, "C:\\tmp\\pass", "C:\\tmp\\out.mp4")
+    // Contains libx264, pass 1, null sink and no audio.
+    let has_x264 = false
+    let has_null = false
+    let has_an = false
+    let i: u64 = 0
+    while i < p1.len() {
+        if p1[i] == "libx264" { has_x264 = true }
+        if p1[i] == "null" { has_null = true }
+        if p1[i] == "-an" { has_an = true }
+        i += 1u64
+    }
+    assert has_x264 && has_null && has_an
+
+    let p2 = encode_args("in.mp4", plan, 2500u64, false, false, .Qsv, 0u8, "C:\\tmp\\pass", "C:\\tmp\\out.mp4")
+    let has_qsv = false
+    let has_faststart = false
+    let has_aac = false
+    i = 0u64
+    while i < p2.len() {
+        if p2[i] == "h264_qsv" { has_qsv = true }
+        if p2[i] == "+faststart" { has_faststart = true }
+        if p2[i] == "aac" { has_aac = true }
+        i += 1u64
+    }
+    assert has_qsv && has_faststart && has_aac
+}
+
+test "log tail trims to last line" {
+    assert log_tail("first\n\n  last error line  \n") == "last error line"
+}

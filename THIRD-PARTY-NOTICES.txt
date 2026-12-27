@@ -1,0 +1,26 @@
+Hemostat bundles the following third-party components.
+
+FFmpeg n9.1 (engine\bin\ffmpeg.exe, engine\bin\ffprobe.exe)
+  License: GPL-3.0-or-later (built with --enable-gpl --enable-version3)
+  Source commit: 74e4393595cf2b5857f0da925c4e0dd74ea306e5
+  Source: https://github.com/FFmpeg/FFmpeg/commit/74e4393595cf2b5857f0da925c4e0dd74ea306e5
+  Build: ffmpeg-minimal-builds ffmpeg-n9.1 (win-x86_64)
+  Build recipe: https://github.com/SimpNick6703/ffmpeg-minimal-builds/commit/6f92bdf29314bd944ce73d02e64165bfb2064eb8
+  Full build configuration and component versions: engine\BUILD_INFO.txt
+
+  The build statically includes:
+    x264 0.165.r3222.b35605a-3        GPL-2.0-or-later
+    x265 4.3-1                        GPL-2.0-or-later
+    nv-codec-headers                 MIT
+    AMF headers                      MIT
+    libvpl 2.17.0-1                  MIT
+    zlib 1.4-2                       Zlib
+    zimg 3.0.6-3                     BSD-3-Clause
+    dav1d 1.5.5-1                    BSD-2-Clause
+
+License texts are provided in engine\licenses\:
+  AMF-LICENSE.txt, dav1d-COPYING, dav1d-PATENTS, FFmpeg-COPYING.GPLv2,
+  FFmpeg-COPYING.GPLv3, FFmpeg-LICENSE.md, libvpl-LICENSE,
+  nv-codec-headers-LICENSE.txt, zlib-LICENSE
+
+Corresponding source for the GPL components is available from the links above.

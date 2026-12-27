@@ -1,0 +1,20 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/hemostat
+
+# build output and local test output
+/dist/
+/tests/tmp/
+*_shrunk*
+*.part
+*.part.*
+
+# screenshots and binary test fixtures stay local (regenerate with tools\gen_images.ps1 etc.)
+/design/
+/tests/fixtures/

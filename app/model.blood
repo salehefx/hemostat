@@ -1,0 +1,247 @@
+/// Shared data model for the Hemostat desktop app.
+namespace hemostat.model
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Videos, Images }
+
+@derive(Copy, Eq, Show)
+pub enum ItemKind { Video, Image }
+
+@derive(Copy, Eq, Show)
+pub enum ItemState { Queued, Running, Done, Skipped, Failed, Cancelled }
+
+pub struct Item {
+    pub id: u64 = 0
+    pub kind: ItemKind = .Video
+    pub path: str = ""
+    pub name: str = ""
+    pub size_bytes: u64 = 0
+    pub state: ItemState = .Queued
+    pub progress: u32 = 0
+    pub stage: str = ""
+    pub error: str = ""
+    pub note: str = ""
+    pub out_path: str = ""
+    pub out_bytes: u64 = 0
+    // Target size captured when the batch started (0 = use the current setting).
+    pub target_bytes: u64 = 0
+    // Video probe (replaced by a fresh probe in the worker at run time)
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub duration_ms: u64 = 0
+    pub fps_milli: u64 = 0
+    pub audio_channels: u64 = 0
+    pub has_audio: bool = false
+    pub hdr: bool = false
+    pub probed: bool = false
+    // Image probe
+    pub img_format: u8 = 0
+    pub has_alpha: bool = false
+    // Last plan / outcome
+    pub out_w: u64 = 0
+    pub out_h: u64 = 0
+    pub plan_kbps: u64 = 0
+}
+
+pub struct Settings {
+    pub tab: Tab = .Videos
+    pub video_preset: u64 = 0
+    pub video_custom_text: str = "20"
+    pub image_preset: u64 = 0
+    pub image_custom_text: str = "500"
+    pub codec: u64 = 0
+    pub resolution: u64 = 0
+    pub encoder: u64 = 0
+    pub keep_audio: bool = true
+    pub image_max_edge: u64 = 0
+    pub image_format: u64 = 0
+    pub out_dir: str = ""
+}
+
+pub const VIDEO_PRESET_COUNT: u64 = 6
+pub const IMAGE_PRESET_COUNT: u64 = 6
+pub const VIDEO_PRESETS: [u64; 5] = [20000000, 50000000, 16000000, 25000000, 18000000]
+pub const IMAGE_PRESETS: [u64; 5] = [2000000, 1000000, 500000, 200000, 100000]
+pub const IMAGE_EDGES: [u64; 5] = [0, 2560, 1920, 1280, 800]
+
+/// Parses a positive whole number (digits only, surrounding spaces allowed).
+pub fn parse_positive_u64(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() == 0 || t.len() > 9 { return .None }
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        i += 1
+    }
+    let v = std.num.parse_u64(t) ?? 0
+    if v == 0 { .None } else { .Some(v) }
+}
+
+pub fn video_target_bytes(s: Settings) -> u64 {
+    if s.video_preset < 5 { return VIDEO_PRESETS[s.video_preset] }
+    let v = parse_positive_u64(s.video_custom_text) ?? 0
+    v * hemostat.core.MB
+}
+
+pub fn image_target_bytes(s: Settings) -> u64 {
+    if s.image_preset < 5 { return IMAGE_PRESETS[s.image_preset] }
+    let v = parse_positive_u64(s.image_custom_text) ?? 0
+    v * hemostat.core.KB
+}
+
+pub fn video_target_valid(s: Settings) -> bool {
+    if s.video_preset < 5u64 { return true }
+    let v = parse_positive_u64(s.video_custom_text) ?? 0u64
+    v >= 1u64 && v <= 2000u64
+}
+
+pub fn image_target_valid(s: Settings) -> bool {
+    if s.image_preset < 5u64 { return true }
+    let v = parse_positive_u64(s.image_custom_text) ?? 0u64
+    v >= 20u64 && v <= 100000u64
+}
+
+pub fn codec_of(ix: u64) -> hemostat.core.Codec {
+    if ix == 1 { .H264 } else if ix == 2 { .Hevc } else { .Auto }
+}
+
+pub fn resolution_of(ix: u64) -> hemostat.core.Resolution {
+    if ix == 1 { .Original } else if ix == 2 { .P1080 } else if ix == 3 { .P720 } else if ix == 4 { .P480 } else { .Auto }
+}
+
+pub fn encoder_of(ix: u64) -> hemostat.core.EncoderMode {
+    if ix == 1 { .Cpu } else { .Auto }
+}
+
+pub fn image_format_of(ix: u64) -> hemostat.core.ImageFormat {
+    if ix == 1 { .Jpeg } else if ix == 2 { .Png } else if ix == 3 { .Webp } else { .Auto }
+}
+
+pub fn image_max_edge_of(ix: u64) -> u64 {
+    if ix < 5 { IMAGE_EDGES[ix] } else { 0 }
+}
+
+pub fn video_settings_of(s: Settings) -> hemostat.core.VideoSettings {
+    hemostat.core.VideoSettings {
+        target_bytes: video_target_bytes(s)
+        codec: codec_of(s.codec)
+        resolution: resolution_of(s.resolution)
+        encoder: encoder_of(s.encoder)
+        keep_audio: s.keep_audio
+    }
+}
+
+pub fn image_settings_of(s: Settings) -> hemostat.core.ImageSettings {
+    hemostat.core.ImageSettings {
+        target_bytes: image_target_bytes(s)
+        max_edge: image_max_edge_of(s.image_max_edge)
+        format: image_format_of(s.image_format)
+    }
+}
+
+pub fn video_preset_name(ix: u64) -> str {
+    match ix {
+        0u64 => "Discord · 20 MB"
+        1u64 => "Nitro · 50 MB"
+        2u64 => "WhatsApp · 16 MB"
+        3u64 => "Messenger · 25 MB"
+        4u64 => "Email · 18 MB"
+        _ => "Custom"
+    }
+}
+
+pub fn image_preset_name(ix: u64) -> str {
+    match ix {
+        0u64 => "2 MB"
+        1u64 => "1 MB"
+        2u64 => "500 KB"
+        3u64 => "200 KB"
+        4u64 => "100 KB"
+        _ => "Custom"
+    }
+}
+
+pub fn image_format_name(ix: u64) -> str {
+    match ix {
+        1u64 => "JPEG"
+        2u64 => "PNG"
+        3u64 => "WebP"
+        _ => "Auto"
+    }
+}
+
+/// Counts non-removed items are tracked separately; here we count all items of a kind.
+pub fn count_kind(items: Vec<Item>, kind: ItemKind) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].kind == kind { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+pub fn total_size(items: Vec<Item>, kind: ItemKind, total_target: u64) -> (u64, u64) {
+    let bytes: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].kind == kind {
+            bytes += items[i].size_bytes
+            n += 1u64
+        }
+        i += 1u64
+    }
+    (bytes, n * total_target)
+}
+
+pub fn index_of_id(items: Vec<Item>, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn has_path(items: Vec<Item>, path: str) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if std.bytes.eq_ignore_ascii_case(items[i].path, 0u64, items[i].path.len(), path) { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn with_item(items: Vec<Item>, id: u64) -> Vec<Item> {
+    let out = Vec.new<Item>()
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].id != id { out.push(items[i].clone()) }
+        i += 1u64
+    }
+    out
+}
+
+pub fn tab_index(t: Tab) -> u64 { if t is .Videos { 0u64 } else { 1u64 } }
+
+test "preset sizes and custom validation" {
+    let s0 = Settings {}
+    assert video_target_bytes(s0) == 20000000u64
+    assert image_target_bytes(s0) == 2000000u64
+    assert image_max_edge_of(0u64) == 0u64 && image_max_edge_of(1u64) == 2560u64 && image_max_edge_of(2u64) == 1920u64 && image_max_edge_of(3u64) == 1280u64 && image_max_edge_of(4u64) == 800u64
+    let s2 = Settings { video_preset: 5u64, video_custom_text: "37" }
+    assert video_target_bytes(s2) == 37000000u64
+    assert video_target_valid(s2)
+    let s3 = Settings { image_preset: 5u64, image_custom_text: "750" }
+    assert image_target_bytes(s3) == 750000u64
+    let bad = Settings { video_preset: 5u64, video_custom_text: "0" }
+    assert !video_target_valid(bad)
+    let too_big = Settings { video_preset: 5u64, video_custom_text: "999999" }
+    assert !video_target_valid(too_big)
+    let bad2 = Settings { image_preset: 5u64, image_custom_text: "12x" }
+    assert !image_target_valid(bad2)
+    let too_small = Settings { image_preset: 5u64, image_custom_text: "5" }
+    assert !image_target_valid(too_small)
+}

@@ -1,0 +1,274 @@
+/// Media probing: ffprobe for videos, pure-Blood header inspection for hemostat.images.
+namespace hemostat.probe
+
+@derive(Copy, Eq, Show)
+pub enum ProbeError {
+    ToolsMissing
+    SpawnFailed
+    BadOutput
+    NoVideo
+    ReadFailed
+    UnsupportedImage
+    BadImage
+}
+
+@derive(Copy, Show)
+pub struct VideoProbe {
+    pub duration_ms: u64
+    pub width: u64
+    pub height: u64
+    pub fps_milli: u64
+    pub audio_channels: u64
+    pub has_audio: bool
+    pub hdr: bool
+    pub size_bytes: u64
+}
+
+@derive(Copy, Show)
+pub struct ImageProbe {
+    pub width: u64
+    pub height: u64
+    pub img_format: u8
+    pub has_alpha: bool
+    pub size_bytes: u64
+}
+
+pub fn describe_probe_error(e: ProbeError) -> str {
+    match e {
+        .ToolsMissing => "The bundled media engine is missing."
+        .SpawnFailed => "Could not start the media engine."
+        .BadOutput => "Could not read this video. It may use an unsupported container or codec."
+        .NoVideo => "No supported video stream was found in this file."
+        .ReadFailed => "Could not read this file."
+        .UnsupportedImage => "This image format is not supported."
+        .BadImage => "This image is damaged or unreadable."
+    }
+}
+
+fn run_tool(program: str, args: Vec<str>, timeout_ms: u64) -> std.Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    let i: u64 = 0
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1u64
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1000000u64)
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    if out.timed_out { return .None }
+    .Some(out)
+}
+
+fn kv(text: str, key: str) -> std.Option<str> {
+    for line in text.split("\n") {
+        let l = line.trim()
+        let eq: u64 = 0u64
+        let found = false
+        while eq < l.len() {
+            if l.byte(eq) == '=' {
+                found = true
+                break
+            }
+            eq += 1u64
+        }
+        if found {
+            let k = l[0 .. eq].trim()
+            if std.bytes.eq_ignore_ascii_case(k, 0u64, k.len(), key) {
+                return .Some(l[eq + 1u64 .. l.len()].trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+fn parse_int_loose(text: str) -> i64 {
+    let t = text.trim()
+    if t.len() == 0u64 { return 0i64 }
+    let i: u64 = 0u64
+    let neg = false
+    if t.byte(0u64) == '-' { neg = true; i = 1u64 } else if t.byte(0u64) == '+' { i = 1u64 }
+    let v: i64 = 0i64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { break }
+        v = v * 10i64 + (b - '0').to_i64()
+        i += 1u64
+    }
+    if neg { -v } else { v }
+}
+
+fn rate_missing(text: str) -> bool {
+    let t = text.trim()
+    t.len() == 0u64 || t.starts_with("0/0") || std.bytes.eq_ignore_ascii_case(t, 0u64, t.len(), "N/A")
+}
+
+fn sar_ratio(text: str) -> (u64, u64) {
+    let t = text.trim()
+    let sep: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ':' || b == '/' { sep = i; break }
+        i += 1u64
+    }
+    if sep == std.u64.MAX || sep + 1u64 >= t.len() { return (0, 0) }
+    let num = std.num.parse_u64(t[0..sep].trim()) ?? 0u64
+    let den = std.num.parse_u64(t[sep + 1u64 .. t.len()].trim()) ?? 0u64
+    (num, den)
+}
+
+/// Probes a video with the bundled ffprobe in two short calls: first video stream, then
+/// container duration/size plus first audio stream channels.
+pub fn probe_video(path: str) -> VideoProbe needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { ProbeError } {
+    let tool = hemostat.store.ffprobe_exe()
+    if !hemostat.store.file_exists(tool) { fail ProbeError.ToolsMissing }
+    if !hemostat.store.file_exists(path) { fail ProbeError.ReadFailed }
+
+    // 1) First video stream fields.
+    let vargs: Vec<str> = [
+        "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,duration,color_transfer,sample_aspect_ratio:stream_tags=rotate:stream_side_data=rotation",
+        "-of", "default=noprint_wrappers=1", path.clone(),
+    ]
+    let vout = match run_tool(tool, vargs, 8000u64) {
+        .Some(o) => o,
+        .None => fail ProbeError.BadOutput,
+    }
+    let vok = match vout.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !vok { fail ProbeError.BadOutput }
+    if vout.stdout.len() == 0u64 { fail ProbeError.NoVideo }
+    let w0 = kv(vout.stdout, "width") ?? ""
+    let h0 = kv(vout.stdout, "height") ?? ""
+    if w0.len() == 0u64 || h0.len() == 0u64 { fail ProbeError.NoVideo }
+    let width = std.num.parse_u64(w0) ?? 0u64
+    let height = std.num.parse_u64(h0) ?? 0u64
+    if width < 2u64 || height < 2u64 { fail ProbeError.BadOutput }
+
+    let avg = kv(vout.stdout, "avg_frame_rate") ?? ""
+    let r = kv(vout.stdout, "r_frame_rate") ?? ""
+    let fps_milli = if rate_missing(avg) {
+        hemostat.core.parse_fps_milli(r)
+    } else {
+        let a = hemostat.core.parse_fps_milli(avg)
+        if a == 0u64 { hemostat.core.parse_fps_milli(r) } else { a }
+    }
+    if fps_milli == 0u64 { fps_milli = 30000u64 }
+
+    let transfer = hemostat.core.lower_ascii(kv(vout.stdout, "color_transfer") ?? "")
+    let hdr = transfer == "smpte2084" || transfer == "arib_std_b67"
+    let stream_dur_s = std.num.parse_f64(kv(vout.stdout, "duration") ?? "0") ?? 0.0
+
+    // Phone videos store rotation as a tag or as display-matrix side data.
+    let rot: i64 = 0i64
+    match kv(vout.stdout, "rotate") {
+        .Some(v) => rot = parse_int_loose(v),
+        .None => (),
+    }
+    match kv(vout.stdout, "rotation") {
+        .Some(v) => rot = parse_int_loose(v),
+        .None => (),
+    }
+
+    // Non-square pixels: report display dimensions so planning and scaling match what the eye sees.
+    let (sn, sd) = sar_ratio(kv(vout.stdout, "sample_aspect_ratio") ?? "")
+    let dw = width
+    let dh = height
+    if sn > 0u64 && sd > 0u64 && sn != sd {
+        dw = (dw * sn + sd / 2u64) / sd
+    }
+    let a = if rot < 0i64 { -rot } else { rot }
+    if a % 180i64 == 90i64 {
+        let t = dw
+        dw = dh
+        dh = t
+    }
+    let disp_w = dw
+    let disp_h = dh
+
+    // 2) Container duration/size and first audio stream channels. If this query fails, keep
+    // going with the video stream's own duration and the file size on disk.
+    let fargs: Vec<str> = ["-v", "error", "-show_entries", "format=duration,size:stream=channels", "-of", "default=noprint_wrappers=1", path.clone()]
+    let dur_s = 0.0
+    let size_bytes = 0u64
+    let channels: u64 = 0u64
+    match run_tool(tool, fargs, 8000u64) {
+        .Some(fout) => {
+            dur_s = std.num.parse_f64(kv(fout.stdout, "duration") ?? "0") ?? 0.0
+            size_bytes = std.num.parse_u64(kv(fout.stdout, "size") ?? "0") ?? 0u64
+            match kv(fout.stdout, "channels") {
+                .Some(c) => channels = std.num.parse_u64(c) ?? 0u64,
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    if dur_s <= 0.0 { dur_s = stream_dur_s }
+    if dur_s <= 0.0 { fail ProbeError.BadOutput }
+    let duration_ms = (dur_s * 1000.0 + 0.5).to_u64()
+    if duration_ms == 0u64 { duration_ms = 1u64 }
+    if size_bytes == 0u64 { size_bytes = hemostat.store.file_size(path) }
+    let has_audio = channels > 0u64
+
+    VideoProbe {
+        duration_ms
+        width: disp_w
+        height: disp_h
+        fps_milli
+        audio_channels: channels
+        has_audio
+        hdr
+        size_bytes
+    }
+}
+
+fn image_format_tag(f: image.Format) -> u8 {
+    if f is .Jpeg { 1u8 }
+    else if f is .Png { 2u8 }
+    else if f is .Webp { 3u8 }
+    else if f is .Bmp { 4u8 }
+    else if f is .Gif { 5u8 }
+    else if f is .Qoi { 6u8 }
+    else { 7u8 }
+}
+
+pub fn image_format_label(tag: u8) -> str {
+    match tag {
+        1u8 => "JPEG"
+        2u8 => "PNG"
+        3u8 => "WebP"
+        4u8 => "BMP"
+        5u8 => "GIF"
+        6u8 => "QOI"
+        7u8 => "PPM"
+        _ => "Image"
+    }
+}
+
+/// Reads the image header with pure Blood; also accounts for EXIF orientation.
+pub fn probe_image(path: str) -> ImageProbe needs { std.sys.Fs, std.sys.Env } fails { ProbeError } {
+    let size_bytes = hemostat.store.file_size(path)
+    if size_bytes == 0u64 { fail ProbeError.ReadFailed }
+    let bytes = match (try hemostat.store.read_bytes(path)) {
+        .Ok(b) => b,
+        .Err(_) => fail ProbeError.ReadFailed,
+    }
+    let cap = image.Caps { max_pixels: 64000000, max_chunks: 16384 }
+    let head = match (try image.inspect(bytes, cap)) {
+        .Ok(h) => h,
+        .Err(e) => match e {
+            .Unsupported => fail ProbeError.UnsupportedImage,
+            _ => fail ProbeError.BadImage,
+        },
+    }
+    let orient = hemostat.images.exif_orientation(bytes)
+    let w = head.w.to_u64()
+    let h = head.h.to_u64()
+    if orient == 5u32 || orient == 6u32 || orient == 7u32 || orient == 8u32 {
+        let t = w
+        w = h
+        h = t
+    }
+    ImageProbe { width: w, height: h, img_format: image_format_tag(head.format), has_alpha: head.has_alpha, size_bytes }
+}
