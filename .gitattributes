@@ -1,1 +1,5 @@
 * text=auto eol=lf
+
+# Blood is not registered in github-linguist yet; this keeps the hint so language stats
+# switch to Blood automatically once Linguist learns the language.
+*.blood linguist-language=Blood linguist-detectable=true
