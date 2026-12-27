@@ -360,7 +360,9 @@ fn run_pass(
     // Absolute cap ~5.8 h; a pass that makes no progress for ~2 min is treated as hung.
     let loops: u32 = 0u32
     let idle: u32 = 0u32
-    let last_raw: u64 = 0u64
+    // Sentinel so the first progress read always resets the stall counter,
+    // even when the media position is legitimately still 0.
+    let last_raw: u64 = std.u64.MAX
     let last_read: u32 = 0u32
     let last_write: u32 = 0u32
     let frac: u32 = 0u32

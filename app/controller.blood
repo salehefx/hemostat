@@ -404,11 +404,19 @@ fn spawn_worker(job_path: str, status_path: str, cancel_path: str, log_path: str
     }
 }
 
+/// Absolute path for a System32 tool, so kill paths do not depend on the inherited PATH.
+fn system_tool(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("SystemRoot") {
+        .Some(v) => if v.len() > 0u64 { "${v}\\System32\\${name}".clone() } else { name.clone() },
+        .None => name.clone(),
+    }
+}
+
 /// Best-effort termination of the detached worker (and its FFmpeg child) by PID.
 /// The PID is first matched against tasklist so a recycled PID can never kill another app.
-fn kill_worker(pid: u32) needs { std.sys.Process } {
+fn kill_worker(pid: u32) needs { std.sys.Process, std.sys.Env } {
     if pid == 0u32 { return }
-    let q = std.sys.command("tasklist")
+    let q = std.sys.command(system_tool("tasklist.exe"))
     std.sys.arg(mut q, "/FI")
     std.sys.arg(mut q, "PID eq ${pid}")
     std.sys.arg(mut q, "/FO")
@@ -424,7 +432,7 @@ fn kill_worker(pid: u32) needs { std.sys.Process } {
         .Err(_) => (),
     }
     if !found { return }
-    let cmd = std.sys.command("taskkill")
+    let cmd = std.sys.command(system_tool("taskkill.exe"))
     std.sys.arg(mut cmd, "/PID")
     std.sys.arg(mut cmd, "${pid}")
     std.sys.arg(mut cmd, "/T")
@@ -722,8 +730,8 @@ const BEAT_STALE_NS: u64 = 30000000000u64
 const IMAGE_BEAT_STALE_NS: u64 = 300000000000u64
 
 fn beat_stale_limit(s: AppState) -> u64 {
-    let kind = kind_of_tab(s.run_tab)
-    if kind is .Image { return IMAGE_BEAT_STALE_NS }
+    // Only an actively compressing image gets the long window (its stage is set before
+    // decode/encode work starts); gaps between items keep the tight 30 s limit.
     let i: u64 = 0u64
     while i < s.items.len() {
         if s.items[i].kind is .Image && s.items[i].state is .Running {

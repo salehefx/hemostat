@@ -193,6 +193,7 @@ pub fn probe_video(path: str) -> VideoProbe needs { std.sys.Process, std.sys.Fs,
     let dur_s = 0.0
     let size_bytes = 0u64
     let channels: u64 = 0u64
+    let b_failed = false
     match run_tool(tool, fargs, 8000u64) {
         .Some(fout) => {
             dur_s = std.num.parse_f64(kv(fout.stdout, "duration") ?? "0") ?? 0.0
@@ -202,7 +203,19 @@ pub fn probe_video(path: str) -> VideoProbe needs { std.sys.Process, std.sys.Fs,
                 .None => (),
             }
         }
-        .None => (),
+        .None => { b_failed = true }
+    }
+    if b_failed {
+        // Call (b) never produced output: retry just the audio query so a
+        // transient failure cannot silently drop an existing audio track.
+        let aargs: Vec<str> = ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "default=noprint_wrappers=1", path.clone()]
+        match run_tool(tool, aargs, 8000u64) {
+            .Some(aout) => match kv(aout.stdout, "channels") {
+                .Some(c) => channels = std.num.parse_u64(c) ?? 0u64,
+                .None => (),
+            },
+            .None => (),
+        }
     }
     if dur_s <= 0.0 { dur_s = stream_dur_s }
     if dur_s <= 0.0 { fail ProbeError.BadOutput }
