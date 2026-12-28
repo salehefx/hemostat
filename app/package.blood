@@ -1,6 +1,6 @@
 Package {
     name: "hemostat"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "hemostat.main"
     windows: Windows {
         icon: "assets/hemostat.ico"
@@ -11,7 +11,7 @@ Package {
     }
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "ui.inbox", source: .Blood, allow_ffi: true }, Dep { name: "image", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "windesk", source: .Path { path: "../vendor/windesk" }, allow_ffi: true }]
     ffi: Ffi {
-        symbols: ["hemostat_enter_exe_dir", "hemostat_enter_worker_root", "hemostat_open_folder"]
+        symbols: ["hemostat_enter_exe_dir", "hemostat_enter_worker_root", "hemostat_open_folder", "hemostat_install_drop_target", "hemostat_dropped_byte_len", "hemostat_take_dropped_files"]
         windows: Link {
             c_sources: ["native/paths.c"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]

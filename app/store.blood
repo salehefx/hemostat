@@ -5,12 +5,35 @@ extern service ExePaths {
     fn enter_exe_dir() -> i32 = "hemostat_enter_exe_dir"
     fn enter_worker_root() -> i32 = "hemostat_enter_worker_root"
     fn open_folder(path: [u8]) -> i32 = "hemostat_open_folder"
+    fn install_drop_target() -> i32 = "hemostat_install_drop_target"
+    fn dropped_byte_len() -> i32 = "hemostat_dropped_byte_len"
+    fn take_dropped_files(out: [u8]) -> i32 = "hemostat_take_dropped_files"
 }
 
 /// Anchors relative bundled paths ("engine\bin", "assets\logo.png") to the folder that
 /// contains this executable, so shortcuts with a different "Start in" folder still work.
 pub fn anchor_working_dir() needs { ExePaths } {
     let _ = ExePaths.enter_exe_dir()
+}
+
+/// Subclasses the main window so files dropped on it are collected for `take_dropped_text`.
+/// Returns false when the window could not be found (drops then simply do not work).
+pub fn install_drop_target() -> bool needs { ExePaths } {
+    ExePaths.install_drop_target() == 0i32
+}
+
+/// Buffered dropped paths as newline-separated UTF-8 ("" when nothing is pending).
+/// Takes at most `cap` bytes; leftover paths stay buffered for the next poll.
+pub fn take_dropped_text(cap: u64) -> str needs { ExePaths } {
+    let pending = ExePaths.dropped_byte_len()
+    if pending <= 0i32 || cap == 0u64 { return "" }
+    let want = if pending.to_u64() < cap { pending.to_u64() } else { cap }
+    let buf = Vec.filled<u8>(want, 0u8)
+    let n = ExePaths.take_dropped_files(buf)
+    if n <= 0i32 { return "" }
+    let count = n.to_u64()
+    if count > want { return "" }
+    std.bytes.to_str(buf[0u64..count]) catch { _ => "" }
 }
 
 /// Worker-side anchor: hemostat_worker.exe sits in <app>\engine\bin, so switch to <app>

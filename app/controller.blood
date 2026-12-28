@@ -29,6 +29,8 @@ pub enum Msg {
     ResetOutDir
     ToggleOpenDone
     DismissToast
+    DropPoll
+    DropNow
 }
 
 pub struct AppState {
@@ -41,6 +43,7 @@ pub struct AppState {
     pub status_file: str = ""
     pub cancel_file: str = ""
     pub poll_ticks: u64 = 0u64
+    pub drop_poll_started: bool = false
     pub saw_status: bool = false
     pub worker_pid: u32 = 0u32
     pub last_beat_value: u64 = 0u64
@@ -339,6 +342,28 @@ fn paste_files(mut s: AppState) needs { windesk.Host, std.sys.Fs, std.sys.Env, s
         return
     }
     add_paths(mut s, paths, true)
+}
+
+/// Drains files dropped on the window (collected by the native drop target) into the queue.
+/// While a batch runs the native buffer is left untouched and retried on the next poll.
+fn poll_drops(mut s: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Process, hemostat.store.ExePaths } {
+    if s.running { return }
+    let pending = hemostat.store.ExePaths.dropped_byte_len()
+    if pending <= 0i32 { return }
+    let text = hemostat.store.take_dropped_text(1048576u64)
+    if text.len() == 0u64 { return }
+    let paths = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            if i > start { paths.push(text[start..i].clone()) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if text.len() > start { paths.push(text[start..text.len()].clone()) }
+    if paths.len() > 0u64 { add_paths(mut s, paths, false) }
 }
 
 // ---------------------------------------------------------------------------
@@ -872,6 +897,11 @@ fn choose_out_dir(mut s: AppState) needs { windesk.Host } {
 }
 
 pub fn handle(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { windesk.Host, std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, hemostat.store.ExePaths } {
+    // First message of any kind starts the perpetual drop poll (200 ms, cheap when idle).
+    if !s.drop_poll_started {
+        s.drop_poll_started = true
+        cmds.after(std.time.millis(50), Msg.DropPoll)
+    }
     match msg {
         .Tab { tab } => if !s.running { s.settings.tab = tab },
         .AddFiles => if !s.running {
@@ -896,6 +926,11 @@ pub fn handle(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { wi
             }
         },
         .DismissToast => s.toast = "",
+        .DropPoll => {
+            poll_drops(mut s)
+            cmds.after(std.time.millis(200), Msg.DropPoll)
+        },
+        .DropNow => poll_drops(mut s),
         .VideoPreset { ix } => if !s.running && ix < hemostat.model.VIDEO_PRESET_COUNT {
             s.settings.video_preset = ix
             save_settings(s.settings)

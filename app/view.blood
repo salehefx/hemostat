@@ -605,7 +605,7 @@ fn draw_queue(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controlle
                 v.text("p", if tab is .Videos { "Pick one or more videos, set a size cap, and Hemostat clamps them under it." } else { "Pick one or more images, set a size cap, and Hemostat shrinks them under it." }, e2)
                 v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
                 button(mut v, "empty_add", if tab is .Videos { "Add videos" } else { "Add images" }, !s.running, false, 0u8, hemostat.controller.Msg.AddFiles)
-                v.text("tip", "or press Ctrl+V to paste files copied in Explorer", e3)
+                v.text("tip", "Drop files here, or press Paste for files copied in Explorer", e3)
                 v.text("formats", if tab is .Videos { "MP4 · MOV · MKV · WEBM · AVI · 3GP" } else { "JPEG · PNG · WEBP · BMP · GIF · QOI" }, e3)
             })
         } else {
@@ -875,5 +875,7 @@ pub fn draw(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controller.
             draw_queue(s, mut v)
             draw_settings(s, mut v)
         })
+        // Dead-space clicks (and the native drop target's wake-up click) poll for dropped files.
+        v.on_click(hemostat.controller.Msg.DropNow)
     })
 }

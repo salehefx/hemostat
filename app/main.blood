@@ -6,6 +6,7 @@ pub fn main() -> u8 {
         hemostat.store.anchor_working_dir()
         let sh = ui.Window.open(1120.0, 640.0, "Hemostat", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
         if !sh.is_open() { return 2u8 }
+        let _ = hemostat.store.install_drop_target()
         defer sh.close()
         let scene = ui.Scene.new<hemostat.controller.Msg>(1120.0, 640.0)
         let state = hemostat.controller.initial_state()

@@ -5,7 +5,7 @@
   A portable Windows 10/11 app that shrinks videos and images under a hard size cap.</p>
   <p>
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square">
-    <img alt="Version" src="https://img.shields.io/badge/version-0.1.1-DC1F3A?style=flat-square">
+    <img alt="Version" src="https://img.shields.io/badge/version-0.1.2-DC1F3A?style=flat-square">
     <img alt="Engine" src="https://img.shields.io/badge/engine-FFmpeg%20n9.1-1F6F43?style=flat-square">
     <img alt="UI" src="https://img.shields.io/badge/UI-Blood%20pkg%2Fui-8F1226?style=flat-square">
   </p>
@@ -40,12 +40,12 @@ new files that fit under that target.
 
 Grab the latest portable archive from the [Releases page](https://github.com/salehefx/hemostat/releases/latest).
 
-1. Download `Hemostat-0.1.1-win64.zip` and extract it anywhere.
+1. Download `Hemostat-0.1.2-win64.zip` and extract it anywhere.
 2. Keep the folder structure intact and run `hemostat.exe` from inside the extracted folder.
 3. Add files, choose a target, press **Clamp**.
 
 ```
-Hemostat-0.1.1-win64\
+Hemostat-0.1.2-win64\
   hemostat.exe
   vcruntime140.dll
   assets\logo.png
@@ -128,7 +128,7 @@ Other details:
 - Output names never overwrite existing files: collisions get `-2`, `-3`, and so on.
 - **Copy** puts the finished file on the clipboard (ready for Ctrl+V in a chat).
 - **Stop** cancels the current batch. Closing the window mid-run also cancels and cleans up.
-- **Ctrl+V** pastes files copied in Explorer.
+- **Drag and drop:** drop files anywhere on the window to add them. **Paste** adds files copied in Explorer.
 - Settings are stored in `%LOCALAPPDATA%\Hemostat\settings.ini`.
 
 ## Build from source
@@ -149,7 +149,7 @@ blood test app/video.blood
 blood build hemostat.main -o .\hemostat.exe
 blood build hemostat.worker.main -o .\engine\bin\hemostat_worker.exe
 
-powershell -File tools\package.ps1     # -> dist\Hemostat-0.1.1-win64.zip
+powershell -File tools\package.ps1     # -> dist\Hemostat-0.1.2-win64.zip
 ```
 
 The FFmpeg binaries (`engine\bin\ffmpeg.exe`, `engine\bin\ffprobe.exe`) are not built from this repository; see

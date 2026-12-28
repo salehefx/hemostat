@@ -91,3 +91,107 @@ int32_t hemostat_open_folder(const uint8_t *path, uint64_t len) {
     HINSTANCE res = ShellExecuteW(NULL, L"open", wbuf, NULL, NULL, SW_SHOWNORMAL);
     return ((INT_PTR)res > 32) ? 0 : -1;
 }
+
+// ---- Drag-and-drop file target -----------------------------------------------------------
+// pkg/ui's Windows shell does not deliver OS file drops, so Hemostat subclasses its own
+// top-level window (found by process + title) and collects dropped paths into a static
+// newline-separated UTF-8 buffer. The subclass proc and the Blood poller both run on the
+// UI thread (window messages), so the buffer needs no lock. Returns 0 on success.
+
+static WNDPROC hemostat_old_wndproc = NULL;
+static char hemostat_drop_buf[1u << 20];
+static uint64_t hemostat_drop_len = 0u;
+
+static LRESULT CALLBACK hemostat_drop_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == WM_DROPFILES) {
+        HDROP hdrop = (HDROP)wparam;
+        static wchar_t wpath[32768];
+        static char upath[98304];
+        UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0u);
+        UINT i = 0u;
+        while (i < count) {
+            UINT wlen = DragQueryFileW(hdrop, i, wpath, 32768u);
+            if (wlen > 0u && wlen < 32768u) {
+                int ulen = WideCharToMultiByte(CP_UTF8, 0, wpath, (int)wlen, upath, (int)sizeof(upath) - 1, NULL, NULL);
+                if (ulen > 0) {
+                    uint64_t need = (uint64_t)ulen + 1u; // bytes + newline separator
+                    if (hemostat_drop_len + need < sizeof(hemostat_drop_buf)) {
+                        memcpy(hemostat_drop_buf + hemostat_drop_len, upath, (size_t)ulen);
+                        hemostat_drop_len += (uint64_t)ulen;
+                        hemostat_drop_buf[hemostat_drop_len] = '\n';
+                        hemostat_drop_len += 1u;
+                    }
+                }
+            }
+            i += 1u;
+        }
+        DragFinish(hdrop);
+        // Wake the Blood side: synthetic click in the gap between the queue panel and the
+        // fixed-width (336pt) settings panel, which the root view maps to a poll-once
+        // message. Children handle their own clicks first, so this never steals a click.
+        RECT rc;
+        if (GetClientRect(hwnd, &rc) && rc.right > 32 && rc.bottom > 32) {
+            UINT dpi = GetDpiForWindow(hwnd);
+            if (dpi == 0u) dpi = 96u;
+            // gap center x = client width - right pad (24pt) - settings (336pt) - half gap (8pt)
+            LONG gap_x = rc.right - (LONG)(368u * dpi / 96u);
+            LONG y = rc.bottom / 2;
+            if (gap_x > 4 && y > 4) {
+                LPARAM pt = MAKELPARAM(gap_x, y);
+                PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+                PostMessageW(hwnd, WM_LBUTTONUP, 0, pt);
+            }
+        }
+        return 0;
+    }
+    return CallWindowProcW(hemostat_old_wndproc, hwnd, msg, wparam, lparam);
+}
+
+struct hemostat_find_ctx {
+    DWORD pid;
+    HWND found;
+};
+
+static BOOL CALLBACK hemostat_find_window(HWND hwnd, LPARAM lp) {
+    struct hemostat_find_ctx *ctx = (struct hemostat_find_ctx *)lp;
+    DWORD pid = 0u;
+    (void)GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) return TRUE;
+    wchar_t title[64];
+    int n = GetWindowTextW(hwnd, title, 64);
+    if (n == 8 && title[0] == L'H' && title[1] == L'e' && title[2] == L'm' && title[3] == L'o'
+        && title[4] == L's' && title[5] == L't' && title[6] == L'a' && title[7] == L't') {
+        ctx->found = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+int32_t hemostat_install_drop_target(void) {
+    if (hemostat_old_wndproc != NULL) return 0; // already installed
+    struct hemostat_find_ctx ctx;
+    ctx.pid = GetCurrentProcessId();
+    ctx.found = NULL;
+    if (!EnumWindows(hemostat_find_window, (LPARAM)&ctx) && ctx.found == NULL) return -1;
+    if (ctx.found == NULL) return -1;
+    DragAcceptFiles(ctx.found, TRUE);
+    hemostat_old_wndproc = (WNDPROC)SetWindowLongPtrW(ctx.found, GWLP_WNDPROC, (LONG_PTR)hemostat_drop_wndproc);
+    return (hemostat_old_wndproc != NULL) ? 0 : -1;
+}
+
+// Bytes currently buffered (newline-separated UTF-8 paths).
+int32_t hemostat_dropped_byte_len(void) {
+    return (int32_t)hemostat_drop_len;
+}
+
+// Copies up to `cap` buffered bytes into `out`, removes them from the buffer, returns the count.
+int32_t hemostat_take_dropped_files(uint8_t *out, uint64_t cap) {
+    if (out == NULL || cap == 0u || hemostat_drop_len == 0u) return 0;
+    uint64_t n = hemostat_drop_len < cap ? hemostat_drop_len : cap;
+    memcpy(out, hemostat_drop_buf, (size_t)n);
+    hemostat_drop_len -= n;
+    if (hemostat_drop_len > 0u) {
+        memmove(hemostat_drop_buf, hemostat_drop_buf + n, (size_t)hemostat_drop_len);
+    }
+    return (int32_t)n;
+}

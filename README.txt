@@ -1,4 +1,4 @@
-Hemostat 0.1.1
+Hemostat 0.1.2
 Clamp it down. Ship it fast.
 
 Hemostat shrinks videos and images under a size cap you choose.
@@ -9,7 +9,7 @@ REQUIREMENTS
   from inside the folder (assets\ and engine\ must stay next to hemostat.exe).
 
 VIDEOS
-  Add videos with "+ Add videos" or Paste (Ctrl+V for files copied in Explorer).
+  Add videos with "+ Add videos", Paste (files copied in Explorer), or by dragging files onto the window.
   Accepted containers: MP4, MOV, M4V, MKV, WEBM, AVI, FLV, 3GP.
   Output files are MP4 named <name>_shrunk.mp4.
   The file picker lists everything ("All files"); unsupported types are skipped with a message.
