@@ -11,7 +11,7 @@ try {
     Set-Ini "video_preset=5`nvideo_custom_text=1`nencoder=1`nkeep_audio=1`n"
     Remove-Item "$fx\real\audio_clip_5s_shrunk*.mp4" -Force -ErrorAction SilentlyContinue
     Start-App
-    Add-Files 384 412 "$fx\real\audio_clip_5s.mp4"
+    Add-Files 675 122 "$fx\real\audio_clip_5s.mp4"
     Start-Sleep -Milliseconds 300
     Shot $script:Hwnd 'flow-audio-add'
     Start-Sleep -Milliseconds 900
@@ -42,12 +42,12 @@ try {
     Shot $script:Hwnd 'flow-saveto-idle'
     # Open the folder picker; verify it comes up above the app, then cancel it.
     Topmost $script:Hwnd
-    Click 635 531 1000
+    Click 693 499 1000
     "dialog after Change: '" + (FgTitle) + "'"
     [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
     Start-Sleep -Milliseconds 500
     Topmost $script:Hwnd
-    Add-Files 384 412 "$fx\noise-960x540-8s.mp4"
+    Add-Files 675 122 "$fx\noise-960x540-8s.mp4"
     Start-Sleep -Milliseconds 900
     Topmost $script:Hwnd
     Shot $script:Hwnd 'flow-saveto-ready'
@@ -64,7 +64,7 @@ try {
     "source leftovers: $((Get-ChildItem $fx -Filter 'noise-960x540-8s_shrunk*' -ErrorAction SilentlyContinue | Measure-Object).Count)"
     # Reset the destination back to 'Beside original'.
     Topmost $script:Hwnd
-    Click 700 492 500
+    Click 757 447 500
     Shot $script:Hwnd 'flow-saveto-reset'
     "ini after reset: " + ((Get-Ini) -replace "`n", ' | ')
   }
@@ -72,7 +72,7 @@ try {
     Remove-Item "$fx\noise-960x540-8s_shrunk*.mp4" -Force -ErrorAction SilentlyContinue
     Set-Ini "video_preset=5`nvideo_custom_text=1`nencoder=0`nkeep_audio=0`n"
     Start-App
-    Add-Files 384 412 "$fx\noise-960x540-8s.mp4"
+    Add-Files 675 122 "$fx\noise-960x540-8s.mp4"
     Start-Sleep -Milliseconds 900
     Topmost $script:Hwnd
     Shot $script:Hwnd 'flow-auto-ready'
@@ -94,7 +94,7 @@ try {
     Remove-Item "$fx\real\jellyfish_1080p60_30MB_shrunk*.mp4" -Force -ErrorAction SilentlyContinue
     Set-Ini "video_preset=0`nencoder=1`nkeep_audio=1`n"
     Start-App
-    Add-Files 384 412 "$fx\real\jellyfish_1080p60_30MB.mp4"
+    Add-Files 675 122 "$fx\real\jellyfish_1080p60_30MB.mp4"
     Start-Sleep -Milliseconds 900
     Topmost $script:Hwnd
     Click 665 578 100
@@ -115,7 +115,7 @@ try {
     Set-Ini "video_preset=5`nvideo_custom_text=1`nencoder=1`nkeep_audio=1`n"
     Remove-Item "$fx\real\audio_clip_5s_shrunk*.mp4" -Force -ErrorAction SilentlyContinue
     Start-App
-    Add-Files 384 412 "$fx\real\audio_clip_5s.mp4"
+    Add-Files 675 122 "$fx\real\audio_clip_5s.mp4"
     Start-Sleep -Milliseconds 900
     Topmost $script:Hwnd
     Click 665 578 100
@@ -145,7 +145,7 @@ try {
     Remove-Item "$fx\noise-960x540-8s_shrunk*.mp4" -Force -ErrorAction SilentlyContinue
     Set-Ini "video_preset=5`nvideo_custom_text=1`nencoder=1`nkeep_audio=0`n"
     Start-App 'D:\Projects\vc\hemostat.exe' $env:TEMP
-    Add-Files 384 412 "$fx\noise-960x540-8s.mp4"
+    Add-Files 675 122 "$fx\noise-960x540-8s.mp4"
     Start-Sleep -Milliseconds 900
     Topmost $script:Hwnd
     Click 665 578 100

@@ -5,7 +5,7 @@
   A portable Windows 10/11 app that shrinks videos and images under a hard size cap.</p>
   <p>
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square">
-    <img alt="Version" src="https://img.shields.io/badge/version-0.1.0-DC1F3A?style=flat-square">
+    <img alt="Version" src="https://img.shields.io/badge/version-0.1.1-DC1F3A?style=flat-square">
     <img alt="Engine" src="https://img.shields.io/badge/engine-FFmpeg%20n9.1-1F6F43?style=flat-square">
     <img alt="UI" src="https://img.shields.io/badge/UI-Blood%20pkg%2Fui-8F1226?style=flat-square">
   </p>
@@ -40,24 +40,27 @@ new files that fit under that target.
 
 Grab the latest portable archive from the [Releases page](https://github.com/salehefx/hemostat/releases/latest).
 
-1. Download `Hemostat-0.1.0-win64.zip` and extract it anywhere.
+1. Download `Hemostat-0.1.1-win64.zip` and extract it anywhere.
 2. Keep the folder structure intact and run `hemostat.exe` from inside the extracted folder.
 3. Add files, choose a target, press **Clamp**.
 
 ```
-Hemostat-0.1.0-win64\
+Hemostat-0.1.1-win64\
   hemostat.exe
+  vcruntime140.dll
   assets\logo.png
   engine\bin\ffmpeg.exe
   engine\bin\ffprobe.exe
   engine\bin\hemostat_worker.exe
+  engine\bin\vcruntime140.dll
   engine\BUILD_INFO.txt
   engine\licenses\
   README.txt
   THIRD-PARTY-NOTICES.txt
 ```
 
-**Requirements:** Windows 10 or 11 (64-bit). No installation and no separate downloads are needed.
+**Requirements:** Windows 10 or 11 (64-bit). No installation, no VC++ Redistributable and no separate
+downloads are needed — the Microsoft C++ runtime DLL the app uses is bundled in the archive.
 
 ## How it works
 
@@ -114,10 +117,16 @@ Files that are already at or under the target are kept untouched and marked **Al
 
 Other details:
 
+- **File picker:** the dialog opens with an **All files (\*.\*)** filter so nothing is hidden by extension;
+  **Supported files** and per-extension filters are also available. Unsupported types are skipped with a
+  message after selection.
+- **Open the folder:** finished cards have a **Folder** button that opens the output folder with the file selected.
+- **Open folder when done:** the switch under Save to opens the output folder once a batch finishes cleanly
+  (no failures or cancels). It is remembered between launches.
 - **Save to** defaults to beside each original. **Change…** picks one folder for the batch, **Reset** switches
   back; the choice is remembered between launches.
 - Output names never overwrite existing files: collisions get `-2`, `-3`, and so on.
-- **Copy** puts the finished file on the clipboard (ready for Ctrl+V in a chat), **Show** opens its folder.
+- **Copy** puts the finished file on the clipboard (ready for Ctrl+V in a chat).
 - **Stop** cancels the current batch. Closing the window mid-run also cancels and cleans up.
 - **Ctrl+V** pastes files copied in Explorer.
 - Settings are stored in `%LOCALAPPDATA%\Hemostat\settings.ini`.
@@ -140,7 +149,7 @@ blood test app/video.blood
 blood build hemostat.main -o .\hemostat.exe
 blood build hemostat.worker.main -o .\engine\bin\hemostat_worker.exe
 
-powershell -File tools\package.ps1     # -> dist\Hemostat-0.1.0-win64.zip
+powershell -File tools\package.ps1     # -> dist\Hemostat-0.1.1-win64.zip
 ```
 
 The FFmpeg binaries (`engine\bin\ffmpeg.exe`, `engine\bin\ffprobe.exe`) are not built from this repository; see
@@ -190,6 +199,9 @@ Hemostat bundles **FFmpeg n9.1** (`ffmpeg.exe`, `ffprobe.exe`) from the minimal 
 [ffmpeg-minimal-builds](https://github.com/SimpNick6703/ffmpeg-minimal-builds), including libx264, libx265, AAC,
 NVENC/QSV/AMF support, dav1d, zlib and zimg. Licence texts and build details are in `engine\licenses\`,
 `engine\BUILD_INFO.txt` and [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt).
+
+The archive also carries Microsoft's **vcruntime140.dll** (Visual C++ Runtime) next to `hemostat.exe` and in
+`engine\bin`, so the app starts on a clean Windows install without the VC++ Redistributable.
 
 Hemostat's own source code does not currently include a licence file; all rights are reserved by the author
 unless stated otherwise.

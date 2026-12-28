@@ -24,3 +24,10 @@ License texts are provided in engine\licenses\:
   nv-codec-headers-LICENSE.txt, zlib-LICENSE
 
 Corresponding source for the GPL components is available from the links above.
+
+Microsoft Visual C++ Runtime (vcruntime140.dll)
+  Bundled beside hemostat.exe and in engine\bin so the app starts on Windows systems without
+  the Visual C++ Redistributable installed.
+  File version: 14.52.37029.0 (x64)
+  Copyright (c) Microsoft Corporation. All rights reserved.
+  Redistributed under the Microsoft Visual Studio redistributable terms.

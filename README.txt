@@ -1,4 +1,4 @@
-Hemostat 0.1.0
+Hemostat 0.1.1
 Clamp it down. Ship it fast.
 
 Hemostat shrinks videos and images under a size cap you choose.
@@ -12,6 +12,7 @@ VIDEOS
   Add videos with "+ Add videos" or Paste (Ctrl+V for files copied in Explorer).
   Accepted containers: MP4, MOV, M4V, MKV, WEBM, AVI, FLV, 3GP.
   Output files are MP4 named <name>_shrunk.mp4.
+  The file picker lists everything ("All files"); unsupported types are skipped with a message.
 
   Fit under:  Discord 20 MB, Nitro 50 MB, WhatsApp 16 MB, Messenger 25 MB,
               Email 18 MB, or Custom (1-2000 MB).
@@ -52,10 +53,14 @@ SAVE TO
   %LOCALAPPDATA%\Hemostat\settings.ini.
 
 QUEUE CONTROLS
-  Stop cancels the running batch. Finished items offer Copy (copies the file to
-  the clipboard) and Show (opens the containing folder with the file selected).
+  Stop cancels the running batch. Finished cards offer Copy (copies the file to the
+  clipboard) and Folder (opens the output folder with the result selected).
+  "Open folder when done" (under SAVE TO) opens the output folder once a batch finishes
+  cleanly, with no failures or cancels.
 
-BUNDLED ENGINE
+BUNDLED ENGINE AND RUNTIME
   engine\bin contains ffmpeg.exe, ffprobe.exe (FFmpeg n9.1 minimal build) and
-  hemostat_worker.exe. License and source details are in engine\BUILD_INFO.txt,
+  hemostat_worker.exe. vcruntime140.dll (Microsoft Visual C++ Runtime) ships next to
+  hemostat.exe and in engine\bin so the app runs on Windows 10/11 without installing the
+  VC++ Redistributable. License and source details are in engine\BUILD_INFO.txt,
   engine\licenses\, and THIRD-PARTY-NOTICES.txt.

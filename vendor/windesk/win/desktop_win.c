@@ -765,16 +765,21 @@ static int32_t desktop_parse_extensions_wide(const uint8_t *ptr, uint64_t len, d
         start = end + 1u;
     }
 
-    size_t spec_count = (ext_count == 1u) ? 1u : (ext_count + 1u);
+    size_t supported = (ext_count == 1u) ? 1u : (ext_count + 1u);
+    // Hemostat: "All files (*.*)" is the first (default) filter so files with other extensions
+    // are still visible in the picker; the app validates the selected type afterwards.
+    size_t spec_count = supported + 1u;
     out->specs = (COMDLG_FILTERSPEC *)calloc(spec_count, sizeof(COMDLG_FILTERSPEC));
     if (out->specs == NULL) {
         free(combined.data);
         desktop_ext_filters_free(out);
         return BLOOD_DESKTOP_ERR_FAILED;
     }
+    out->specs[0].pszName = L"All files (*.*)";
+    out->specs[0].pszSpec = L"*.*";
     if (ext_count == 1u) {
-        out->specs[0].pszName = out->owned[0];
-        out->specs[0].pszSpec = out->owned[0];
+        out->specs[1].pszName = out->owned[0];
+        out->specs[1].pszSpec = out->owned[0];
     } else {
         const wchar_t nul = L'\0';
         if (!desktop_wbuf_append(&combined, &nul, 1u) ||
@@ -785,11 +790,11 @@ static int32_t desktop_parse_extensions_wide(const uint8_t *ptr, uint64_t len, d
         }
         wchar_t *all_spec = combined.data;
         combined.data = NULL;
-        out->specs[0].pszName = L"Supported files";
-        out->specs[0].pszSpec = all_spec;
+        out->specs[1].pszName = L"Supported files";
+        out->specs[1].pszSpec = all_spec;
         for (size_t i = 0u; i < ext_count; i++) {
-            out->specs[i + 1u].pszName = out->owned[i];
-            out->specs[i + 1u].pszSpec = out->owned[i];
+            out->specs[i + 2u].pszName = out->owned[i];
+            out->specs[i + 2u].pszSpec = out->owned[i];
         }
     }
     free(combined.data);

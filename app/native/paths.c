@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <shellapi.h>
 #include <stdint.h>
 
 // Both helpers move the process working directory so bundled relative paths
@@ -77,4 +78,16 @@ int32_t hemostat_enter_worker_root(void) {
         wbuf[s2 - 1u] = L'\0';      // drop the separator before "engine"
     }
     return SetCurrentDirectoryW(wbuf) ? 0 : -1;
+}
+
+// Opens a folder in Explorer. `path` is UTF-8 without a NUL terminator (Blood slice).
+// Returns 0 on success, -1 on failure. ShellExecuteW returns an HINSTANCE > 32 on success.
+int32_t hemostat_open_folder(const uint8_t *path, uint64_t len) {
+    static wchar_t wbuf[32768];
+    if (path == NULL || len == 0u || len > 32767u) return -1;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, (int)len, wbuf, 32767);
+    if (wlen <= 0) return -1;
+    wbuf[wlen] = L'\0';
+    HINSTANCE res = ShellExecuteW(NULL, L"open", wbuf, NULL, NULL, SW_SHOWNORMAL);
+    return ((INT_PTR)res > 32) ? 0 : -1;
 }

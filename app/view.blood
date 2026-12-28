@@ -551,7 +551,7 @@ fn draw_item(s: hemostat.controller.AppState, ix: u64, mut v: ui.View<hemostat.c
                 v.text("info", cut_bytes(line, 78u64), info_st)
                 v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
                 mini_action(mut v, "copy", "Copy", hemostat.controller.Msg.Copy { id })
-                mini_action(mut v, "show", "Show", hemostat.controller.Msg.Show { id })
+                mini_action(mut v, "show", "Folder", hemostat.controller.Msg.Show { id })
             })
         } else if is_failed {
             let err = cut_bytes(s.items[ix].error, 130u64)
@@ -632,6 +632,14 @@ fn draw_queue(s: hemostat.controller.AppState, mut v: ui.View<hemostat.controlle
             if s.settings.out_dir.len() > 0u64 {
                 small_button(mut v, "reset_dir", "Reset", !s.running, hemostat.controller.Msg.ResetOutDir)
             }
+        })
+
+        let open_st = v.style(ui.Style { bg: .Some(col(0x121116)), border_w: 1.0, border: .Some(col(0x27232C)), radius: 10.0, pad: ui.Insets.xy(12.0, 6.0) })
+        v.row("open_row", ui.Box { w: .Fill, style: open_st, align: .Center, gap: 8.0, h: .Fixed { pt: 44.0 } }, |mut v| {
+            let l = v.style(ui.Style { font: f_med(12.0), color: .Some(col(if s.settings.open_after_done { C_TEXT } else { C_FAINT })) })
+            v.text("label", "Open folder when done", l)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.switch(mut v, "open_done_sw", "", s.settings.open_after_done, hemostat.controller.Msg.ToggleOpenDone, .Dark)
         })
 
         // Toast banner

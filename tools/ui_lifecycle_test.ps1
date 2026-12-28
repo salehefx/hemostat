@@ -14,7 +14,7 @@ try {
   Set-Ini "video_preset=0`nencoder=1`nkeep_audio=1`n"
   Remove-Item $out -Force -ErrorAction SilentlyContinue
   Start-App
-  Add-Files 384 412 $fx
+  Add-Files 675 122 $fx
   Start-Sleep -Milliseconds 900
   Topmost $script:Hwnd
   Click 665 578 100

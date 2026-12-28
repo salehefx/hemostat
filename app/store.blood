@@ -4,6 +4,7 @@ namespace hemostat.store
 extern service ExePaths {
     fn enter_exe_dir() -> i32 = "hemostat_enter_exe_dir"
     fn enter_worker_root() -> i32 = "hemostat_enter_worker_root"
+    fn open_folder(path: [u8]) -> i32 = "hemostat_open_folder"
 }
 
 /// Anchors relative bundled paths ("engine\bin", "assets\logo.png") to the folder that

@@ -101,7 +101,7 @@ try {
   Shot $hwnd "hemostat-idle" $ShotDir
 
   # 1) Add the fixture video through the native file picker.
-  Click 384 412 900
+  Click 675 122 900
   Start-Sleep -Milliseconds 900
   "foreground after Add click: '" + (FgTitle) + "'"
   [System.Windows.Forms.Clipboard]::SetText($Fixture)

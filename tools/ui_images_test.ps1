@@ -103,7 +103,7 @@ try {
   "fg after tab: '" + (FgTitle) + "'"
 
   # Add image through the native picker.
-  Click 386 410 1000
+  Click 675 122 1000
   Start-Sleep -Milliseconds 700
   "foreground after Add images click: '" + (FgTitle) + "'"
   [System.Windows.Forms.Clipboard]::SetText($Fixture)
